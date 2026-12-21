@@ -4036,142 +4036,6 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
     }
     return { groups, means };
   }
-  function lightOfFaces(obs, groups, S) {
-    const faces = obs.length / S, gain = [];
-    let true6 = Array.from({ length: 6 }, (_, g) => {
-      const s = [0, 0, 0];
-      let k = 0;
-      groups.forEach((x, i) => {
-        if (x === g) {
-          k++;
-          for (let c = 0; c < 3; c++) s[c] += obs[i][c];
-        }
-      });
-      return s.map((v) => v / Math.max(1, k));
-    });
-    for (let it = 0; it < 3; it++) {
-      gain.length = 0;
-      for (let f = 0; f < faces; f++) {
-        const gf = [0, 1, 2].map((c) => {
-          let num = 0, den = 0;
-          for (let i = f * S; i < (f + 1) * S; i++) {
-            const t = true6[groups[i]][c];
-            num += obs[i][c] * t;
-            den += t * t;
-          }
-          return den > 1e-9 ? num / den : 1;
-        });
-        gain.push(gf);
-      }
-      for (let c = 0; c < 3; c++) {
-        const avg = gain.reduce((a, g) => a + g[c], 0) / faces;
-        for (const g of gain) g[c] = Math.max(0.2, g[c] / avg);
-      }
-      true6 = true6.map((_, g) => {
-        const s = [0, 0, 0];
-        let k = 0;
-        groups.forEach((x, i) => {
-          if (x === g) {
-            k++;
-            const gf = gain[Math.floor(i / S)];
-            for (let c = 0; c < 3; c++) s[c] += obs[i][c] / gf[c];
-          }
-        });
-        return s.map((v) => v / Math.max(1, k));
-      });
-    }
-    return gain;
-  }
-  function classifyCube(rgbs, N, validate2 = null, opts = {}) {
-    const S = N * N, obs = rgbs.map((c) => c.map(lin));
-    const plain = readOnce(obs, N, false);
-    if (!validate2 || validate2(plain.f)) return finish(plain, 0, validate2);
-    const lit = readOnce(obs, N, true);
-    if (validate2(lit.f)) return finish(lit, 0, validate2);
-    for (const r of opts.repair === false ? [] : [plain, lit]) {
-      const fixed = repair(r.f, r.labs, r.means, validate2, r.pinned);
-      if (fixed) return finish({ ...r, f: fixed.f }, fixed.swaps, validate2);
-    }
-    return finish(lit, 0, validate2);
-  }
-  function finish(r, repaired, validate2) {
-    let spread = 0;
-    r.labs.forEach((l, i) => {
-      spread = Math.max(spread, dist(l, r.means[r.f[i]]));
-    });
-    return { f: r.f, means: r.means, spread, repaired, valid: validate2 ? validate2(r.f) : void 0 };
-  }
-  function readOnce(obs, N, correctLight) {
-    const S = N * N, n = obs.length;
-    let labs = obs.map(linToLab), means, pinned = null;
-    if (N === 3) {
-      pinned = new Int8Array(n).fill(-1);
-      means = [];
-      for (let face = 0; face < 6; face++) {
-        pinned[face * 9 + 4] = face;
-        means.push(labs[face * 9 + 4]);
-      }
-    } else {
-      const near = labs.map((l) => {
-        let b = 0;
-        for (let g = 1; g < 6; g++) if (nameDist(l, PROTOS[g]) < nameDist(l, PROTOS[b])) b = g;
-        return b;
-      });
-      means = PROTOS.map((p, g) => meanOf(labs, near, g) || p);
-    }
-    let groups;
-    ({ groups, means } = settle(labs, means, S, pinned));
-    for (let round = 0; correctLight && round < 4; round++) {
-      const gain = lightOfFaces(obs, groups, S);
-      labs = obs.map((c, i) => linToLab(c.map((v, ch) => v / gain[Math.floor(i / S)][ch])));
-      const before = groups;
-      ({ groups, means } = settle(labs, means.map((m, g) => meanOf(labs, groups, g) || m), S, pinned));
-      if (groups.every((g, i) => g === before[i])) break;
-    }
-    const naming = hungarian(means.map((m) => PROTOS.map((p) => nameDist(m, p))));
-    const f = new Uint8Array(n);
-    groups.forEach((g, i) => {
-      f[i] = naming[g];
-    });
-    const byColour = new Array(6);
-    means.forEach((m, g) => {
-      byColour[naming[g]] = m;
-    });
-    return { f, means: byColour, labs, pinned };
-  }
-  function repair(f, labs, means, validate2, pinned) {
-    const n = f.length, swaps = [];
-    for (let i = 0; i < n; i++) {
-      if (pinned && pinned[i] >= 0) continue;
-      for (let j = i + 1; j < n; j++) {
-        if (f[i] === f[j] || pinned && pinned[j] >= 0) continue;
-        const cost = dist(labs[i], means[f[j]]) + dist(labs[j], means[f[i]]) - dist(labs[i], means[f[i]]) - dist(labs[j], means[f[j]]);
-        swaps.push([cost, i, j]);
-      }
-    }
-    swaps.sort((a, b) => a[0] - b[0]);
-    const swapped = (g, [, i, j]) => {
-      const h = Uint8Array.from(g);
-      h[i] = g[j];
-      h[j] = g[i];
-      return h;
-    };
-    for (const s of swaps.slice(0, 400)) {
-      const g = swapped(f, s);
-      if (validate2(g)) return { f: g, swaps: 1 };
-    }
-    const few = swaps.slice(0, 48);
-    let best = null;
-    for (let a = 0; a < few.length; a++) for (let b = a + 1; b < few.length; b++) {
-      const [, i1, j1] = few[a], [, i2, j2] = few[b];
-      if ((/* @__PURE__ */ new Set([i1, j1, i2, j2])).size < 4) continue;
-      const cost = few[a][0] + few[b][0];
-      if (best && cost >= best.cost) continue;
-      const g = swapped(swapped(f, few[a]), few[b]);
-      if (validate2(g)) best = { f: g, cost, swaps: 2 };
-    }
-    return best;
-  }
   function readCells(labs, means = PROTOS) {
     return labs.map((l) => {
       let b = 0, b2 = -1;
@@ -4188,58 +4052,6 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
   function faceFrame(face, up = FACE_UP[face]) {
     const n = NORMALS3[face], u = NORMALS3[up];
     return { n, up: u, right: cross(n.map((v) => -v), u) };
-  }
-  function faceGrid(P4, face, up = FACE_UP[face]) {
-    const N = P4.N, M = N - 1, { n, up: u, right } = faceFrame(face, up), out = new Int16Array(N * N);
-    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
-      const p = [0, 1, 2].map((k) => (2 * c - M) * right[k] + (M - 2 * r) * u[k] + M * n[k]);
-      out[r * N + c] = P4.faceletAt(p, face);
-    }
-    return out;
-  }
-  var SCAN_STEPS = [
-    { face: 2, up: 0, say: "Hold the cube up with one side to the camera.", more: "On a 3×3, green to the camera with white on top matches the screen.", turn: null },
-    { face: 1, up: 0, say: "Turn the cube a quarter so the side on your left faces the camera.", more: "Keep the same side on top.", turn: "y" },
-    { face: 5, up: 0, say: "Another quarter turn the same way.", more: "Keep the same side on top.", turn: "y" },
-    { face: 4, up: 0, say: "And one more quarter turn the same way.", more: "Keep the same side on top.", turn: "y" },
-    { face: 0, up: 5, say: "Turn it once more so the first side faces the camera, then tip the top towards the camera.", more: "The top side now faces the camera.", turn: "tip" },
-    { face: 3, up: 2, say: "Tip it the same way twice more.", more: "The bottom side now faces the camera.", turn: "tip2" }
-  ];
-  function frontColours(P4, f) {
-    return Array.from(faceGrid(P4, 2, 0), (i) => f[i]);
-  }
-  function sameFace(seen, want, allow) {
-    let unsure = 0;
-    for (let i = 0; i < want.length; i++) {
-      if (seen[i] < 0) {
-        if (++unsure > allow) return false;
-        continue;
-      }
-      if (seen[i] !== want[i]) return false;
-    }
-    return true;
-  }
-  function explain(P4, f, seen, path, allow = 0) {
-    const now2 = frontColours(P4, f);
-    if (sameFace(seen, now2, allow)) return { kind: "same" };
-    if (path) {
-      for (let j = 1; j < Math.min(path.length, 4); j++) if (sameFace(seen, frontColours(P4, path[j]), allow)) return { kind: "path", to: j };
-    }
-    const hits = /* @__PURE__ */ new Map();
-    for (const m of Object.values(P4.MOVES)) {
-      if (m.isRotation) continue;
-      const g = P4.apply(f, m), key = g.join("");
-      if (!hits.has(key) && sameFace(seen, frontColours(P4, g), allow)) hits.set(key, m.name);
-    }
-    if (!hits.size) {
-      for (const r of P4.ROTATIONS) if (r.moves.length && sameFace(seen, frontColours(P4, P4.applyAll(f, r.moves)), allow)) return { kind: "turned", moves: r.moves };
-      return { kind: "lost" };
-    }
-    const names = [...hits.values()];
-    if (names.length === 1) return { kind: "move", name: names[0] };
-    const plain = names.filter((n) => /^[URFDLB](2|')?$/.test(n));
-    if (plain.length === 1) return { kind: "move", name: plain[0] };
-    return { kind: "unclear", names };
   }
 
   // src/arrows.js
@@ -4605,7 +4417,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
     scene.add(root);
     let P4 = null, N = 3, H = 1;
     let cubies2 = [], tiles = [];
-    const NORMALS5 = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+    const NORMALS6 = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
     const zAxis = new T2.Vector3(0, 0, 1);
     let explodeTarget = 0, explodeCur = 0;
     let buildAnim = null;
@@ -4651,7 +4463,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
         g.userData.c = c;
         g.userData.stagger = Math.min(0.32, Math.hypot(c[0], c[1], c[2]) * 0.09);
         g.add(new T2.Mesh(bodyGeo, bodyMat));
-        NORMALS5.forEach((n, face) => {
+        NORMALS6.forEach((n, face) => {
           if (n[0] * c[0] + n[1] * c[1] + n[2] * c[2] !== H) return;
           const tile = new T2.Mesh(tileGeo, blankMat);
           tile.position.set(n[0], n[1], n[2]).multiplyScalar(BODY / 2);
@@ -4863,12 +4675,12 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       const darkMat = new T2.MeshBasicMaterial({ color: 461590, transparent: true, opacity: 0.52, side: T2.DoubleSide, depthWrite: false, toneMapped: false });
       const liteMat = new T2.MeshBasicMaterial({ color: 16777215, transparent: true, opacity: 0.96, side: T2.DoubleSide, depthWrite: false, toneMapped: false });
       for (const dir of [-1, 1]) {
-        const geo = new T2.ShapeGeometry(mkChev(dir));
-        const d = new T2.Mesh(geo, darkMat);
+        const geo2 = new T2.ShapeGeometry(mkChev(dir));
+        const d = new T2.Mesh(geo2, darkMat);
         d.scale.setScalar(1.24);
         d.position.z = 1e-3;
         d.renderOrder = 4;
-        const l = new T2.Mesh(geo, liteMat);
+        const l = new T2.Mesh(geo2, liteMat);
         l.position.z = 3e-3;
         l.renderOrder = 5;
         g.add(d, l);
@@ -5224,8 +5036,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       s.closePath();
       return s;
     }
-    function mapOrbitUV(geo, aStart, aSpan, r) {
-      const pos = geo.attributes.position, uv = geo.attributes.uv;
+    function mapOrbitUV(geo2, aStart, aSpan, r) {
+      const pos = geo2.attributes.position, uv = geo2.attributes.uv;
       const TWO_PI = Math.PI * 2;
       for (let i = 0; i < pos.count; i++) {
         const x = pos.getX(i), y = pos.getY(i);
@@ -5237,10 +5049,10 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
         uv.setXY(i, u, v);
       }
       uv.needsUpdate = true;
-      return geo;
+      return geo2;
     }
-    function mapArrowUV(geo, kind, len, r) {
-      const pos = geo.attributes.position, uv = geo.attributes.uv;
+    function mapArrowUV(geo2, kind, len, r) {
+      const pos = geo2.attributes.position, uv = geo2.attributes.uv;
       const a0 = 0.44 * Math.PI, span = 1.38 * Math.PI;
       for (let i = 0; i < pos.count; i++) {
         const x = pos.getX(i), y = pos.getY(i);
@@ -5258,7 +5070,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
         }
       }
       uv.needsUpdate = true;
-      return geo;
+      return geo2;
     }
     function badge(label = "2") {
       const key2 = String(label);
@@ -6793,9 +6605,9 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       g = applyAll(g, mv);
       fn = applyAll(fn, mv);
     };
-    const cross3 = solveCross(fn);
-    add2("cross", "Cross", cross3, { note: `Four ${COLOR_NAMES2[crossColor]} edges around the bottom centre, each matching its side.` });
-    run(cross3);
+    const cross4 = solveCross(fn);
+    add2("cross", "Cross", cross4, { note: `Four ${COLOR_NAMES2[crossColor]} edges around the bottom centre, each matching its side.` });
+    run(cross4);
     let pairNo = 0;
     for (; ; ) {
       const open = SLOTS.filter((s) => !(findCorner(fn, s.corner) === s.corner * 3 && findEdge(fn, s.edge) === s.edge * 2));
@@ -7253,8 +7065,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       if (fc === u || fc === OPP[u]) continue;
       const rc = rColourFor(u, fc);
       if (rc == null) continue;
-      const faceOf = (col) => col === fc ? "F" : col === OPP[fc] ? "B" : col === rc ? "R" : col === OPP[rc] ? "L" : null;
-      const fb = faceOf(b), fcc = faceOf(c);
+      const faceOf2 = (col) => col === fc ? "F" : col === OPP[fc] ? "B" : col === rc ? "R" : col === OPP[rc] ? "L" : null;
+      const fb = faceOf2(b), fcc = faceOf2(c);
       const onFB = fb === "F" || fb === "B";
       if (onFB !== ringFB) continue;
       goals.push(FACE_BITS[fb] * 2 ** 24 + FACE_BITS[fcc]);
@@ -7543,7 +7355,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
   }
 
   // src/camera.js
-  var CELL = 24;
+  var LONG = 560;
   function createCamera(video) {
     let stream = null;
     const canvas = document.createElement("canvas");
@@ -7566,7 +7378,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
           e.name = window.isSecureContext === false ? "InsecureContext" : "NotSupported";
           throw e;
         }
-        const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+        const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
         stream = s;
         video.srcObject = s;
         video.muted = true;
@@ -7582,43 +7394,1334 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
         stream = null;
         video.srcObject = null;
       },
-      /** The guide square, in video pixels. */
-      guide(scale = 0.62) {
-        const w = video.videoWidth, h = video.videoHeight, side = Math.round(Math.min(w, h) * scale);
-        return { x: Math.round((w - side) / 2), y: Math.round((h - side) / 2), side, w, h };
+      /** The current picture: { data (RGBA), w, h, scale } with scale = video pixels per frame pixel. */
+      grab() {
+        if (!api.ready) return null;
+        const W = video.videoWidth, H = video.videoHeight, k = Math.min(1, LONG / Math.max(W, H)), w = Math.round(W * k), h = Math.round(H * k);
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        g.drawImage(video, 0, 0, w, h);
+        return { data: g.getImageData(0, 0, w, h).data, w, h, scale: W / w };
+      },
+      /** The last grabbed picture as a small canvas copy, for saving. */
+      snapshot() {
+        const c = document.createElement("canvas");
+        c.width = canvas.width;
+        c.height = canvas.height;
+        c.getContext("2d").drawImage(canvas, 0, 0);
+        return c;
+      }
+    };
+    return api;
+  }
+
+  // src/detect.js
+  var STRENGTHS = [9, 16, 28, 48];
+  var MIN_FOUND = { 2: 4, 3: 6, 4: 11 };
+  var maxBent = (N, found) => 0.4 - 0.45 * (N * N - found) / (N * N);
+  var buf = { n: 0 };
+  function buffers(n) {
+    if (buf.n !== n) buf = { n, edge: new Uint8Array(n), label: new Int32Array(n), stack: new Int32Array(n), soft: new Uint8Array(n * 3), tmp: new Uint16Array(n * 3) };
+    return buf;
+  }
+  function edges(px, w, h, b) {
+    const { soft, tmp, edge } = b;
+    for (let y = 0; y < h; y++) {
+      let i = y * w, o = i * 3;
+      for (let x = 0; x < w; x++, i++, o += 3) {
+        const l = (x ? i - 1 : i) * 4, m = i * 4, r = (x < w - 1 ? i + 1 : i) * 4;
+        tmp[o] = px[l] + 2 * px[m] + px[r];
+        tmp[o + 1] = px[l + 1] + 2 * px[m + 1] + px[r + 1];
+        tmp[o + 2] = px[l + 2] + 2 * px[m + 2] + px[r + 2];
+      }
+    }
+    const W = w * 3;
+    for (let y = 0; y < h; y++) {
+      const o = y * W, u = (y ? y - 1 : y) * W, d = (y < h - 1 ? y + 1 : y) * W;
+      for (let k = 0; k < W; k++) soft[o + k] = tmp[u + k] + 2 * tmp[o + k] + tmp[d + k] >> 4;
+    }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!x || !y || x === w - 1 || y === h - 1) {
+        edge[i] = 255;
+        continue;
+      }
+      const o = i * 3;
+      let g = 0, top = 0;
+      for (let c = 0; c < 3; c++) {
+        const v = soft[o + c];
+        if (v > top) top = v;
+        const gx = Math.abs(soft[o + 3 + c] - soft[o - 3 + c]), gy = Math.abs(soft[o + W + c] - soft[o - W + c]);
+        const s = gx > gy ? gx + (gy >> 1) : gy + (gx >> 1);
+        if (s > g) g = s;
+      }
+      g = g * 200 / (70 + top * 0.65 + 1);
+      edge[i] = g > 255 ? 255 : g;
+    }
+  }
+  function patches(w, h, T2, b, minA, maxA, out) {
+    const { edge, label, stack } = b;
+    label.fill(0);
+    let id = 0;
+    for (let s = 0; s < label.length; s++) {
+      if (label[s] || edge[s] >= T2) continue;
+      id++;
+      let top = 0, n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
+      stack[top++] = s;
+      label[s] = id;
+      const x0 = s % w, y0 = s / w | 0;
+      while (top) {
+        const p = stack[--top], x = p % w - x0, y = (p / w | 0) - y0;
+        n++;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+        syy += y * y;
+        let q = p - 1;
+        if (!label[q] && edge[q] < T2) {
+          label[q] = id;
+          stack[top++] = q;
+        }
+        q = p + 1;
+        if (!label[q] && edge[q] < T2) {
+          label[q] = id;
+          stack[top++] = q;
+        }
+        q = p - w;
+        if (!label[q] && edge[q] < T2) {
+          label[q] = id;
+          stack[top++] = q;
+        }
+        q = p + w;
+        if (!label[q] && edge[q] < T2) {
+          label[q] = id;
+          stack[top++] = q;
+        }
+      }
+      if (n < minA || n > maxA) continue;
+      const mx = sx / n, my = sy / n, cxx = sxx / n - mx * mx + 1 / 12, cxy = sxy / n - mx * my, cyy = syy / n - my * my + 1 / 12;
+      const det = cxx * cyy - cxy * cxy;
+      if (det <= 0) continue;
+      const fill = n / (12 * Math.sqrt(det));
+      if (fill < 0.84 || fill > 1.09) continue;
+      const tr = cxx + cyy, e = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+      if ((tr / 2 + e) / (tr / 2 - e) > 12) continue;
+      out.push({ x: x0 + mx, y: y0 + my, area: n, cxx, cxy, cyy, T: T2 });
+    }
+  }
+  function cellMisfit(p, a, b) {
+    const D = a[0] * b[1] - a[1] * b[0];
+    if (Math.abs(D) < 1e-6) return 9;
+    const i00 = b[1] / D, i01 = -b[0] / D, i10 = -a[1] / D, i11 = a[0] / D;
+    const uu = i00 * i00 * p.cxx + 2 * i00 * i01 * p.cxy + i01 * i01 * p.cyy;
+    const vv = i10 * i10 * p.cxx + 2 * i10 * i11 * p.cxy + i11 * i11 * p.cyy;
+    const uv = i00 * i10 * p.cxx + (i00 * i11 + i01 * i10) * p.cxy + i01 * i11 * p.cyy;
+    const su = Math.sqrt(12 * uu), sv = Math.sqrt(12 * vv);
+    if (su > 1.06 || sv > 1.06 || su < 0.42 || sv < 0.42) return 9;
+    return Math.abs(su - sv) + Math.abs(uv) * 12 / (su * sv);
+  }
+  function nearest(list, x, y, r2) {
+    let best = -1, bd = r2;
+    for (let i = 0; i < list.length; i++) {
+      const dx = list[i].x - x, dy = list[i].y - y, d = dx * dx + dy * dy;
+      if (d < bd) {
+        bd = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+  function grow(list, i, a, b, N) {
+    const cells = /* @__PURE__ */ new Map([["0,0", { u: 0, v: 0, i, a, b }]]), queue = [cells.get("0,0")], used = /* @__PURE__ */ new Set([i]);
+    const R = N + 1;
+    while (queue.length) {
+      const c = queue.shift(), p = list[c.i];
+      for (const [du, dv] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const u = c.u + du, v = c.v + dv, key = u + "," + v;
+        if (cells.has(key) || Math.abs(u) > R || Math.abs(v) > R) continue;
+        const s = du ? c.a : c.b, sg = du || dv, len2 = s[0] * s[0] + s[1] * s[1];
+        const j = nearest(list, p.x + sg * s[0], p.y + sg * s[1], len2 * 0.055);
+        if (j < 0 || used.has(j)) continue;
+        const q = list[j], step = [sg * (q.x - p.x), sg * (q.y - p.y)];
+        if (q.area > p.area * 1.9 || p.area > q.area * 1.9) continue;
+        const mix = (o, t) => [o[0] * 0.5 + t[0] * 0.5, o[1] * 0.5 + t[1] * 0.5];
+        const na = du ? mix(c.a, step) : c.a, nb = dv ? mix(c.b, step) : c.b;
+        if (cellMisfit(q, na, nb) > 0.5) continue;
+        const nc = { u, v, i: j, a: na, b: nb };
+        cells.set(key, nc);
+        used.add(j);
+        queue.push(nc);
+      }
+    }
+    return cells;
+  }
+  function fitPerspective(pts2) {
+    let mx = 0, my = 0;
+    for (const p of pts2) {
+      mx += p[2];
+      my += p[3];
+    }
+    mx /= pts2.length;
+    my /= pts2.length;
+    let sc = 0;
+    for (const p of pts2) sc += Math.hypot(p[2] - mx, p[3] - my);
+    sc = sc / pts2.length || 1;
+    const A = Array.from({ length: 8 }, () => new Float64Array(9));
+    const add2 = (r, t) => {
+      for (let i = 0; i < 8; i++) {
+        for (let j = 0; j < 8; j++) A[i][j] += r[i] * r[j];
+        A[i][8] += r[i] * t;
+      }
+    };
+    for (const [u, v, X, Y] of pts2) {
+      const x = (X - mx) / sc, y = (Y - my) / sc;
+      add2([u, v, 1, 0, 0, 0, -u * x, -v * x], x);
+      add2([0, 0, 0, u, v, 1, -u * y, -v * y], y);
+    }
+    A[6][6] += 0.02 * pts2.length;
+    A[7][7] += 0.02 * pts2.length;
+    for (let i = 0; i < 8; i++) {
+      let p = i;
+      for (let r = i + 1; r < 8; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+      if (Math.abs(A[p][i]) < 1e-12) return null;
+      [A[i], A[p]] = [A[p], A[i]];
+      for (let r = 0; r < 8; r++) if (r !== i) {
+        const k = A[r][i] / A[i][i];
+        if (k) for (let c = i; c < 9; c++) A[r][c] -= k * A[i][c];
+      }
+    }
+    const q = A.map((r, i) => r[8] / r[i]);
+    const H = [q[0] * sc + mx * q[6], q[1] * sc + mx * q[7], q[2] * sc + mx, q[3] * sc + my * q[6], q[4] * sc + my * q[7], q[5] * sc + my, q[6], q[7], 1];
+    return H;
+  }
+  var project = (H, u, v) => {
+    const w = H[6] * u + H[7] * v + H[8];
+    return [(H[0] * u + H[1] * v + H[2]) / w, (H[3] * u + H[4] * v + H[5]) / w];
+  };
+  var med = (a) => {
+    a.sort((p, q) => p - q);
+    return a[a.length >> 1];
+  };
+  function cellColour(px, w, h, H, u, v, half) {
+    const R = [], G = [], B = [];
+    const K = 4;
+    for (let i = -K; i <= K; i++) for (let j = -K; j <= K; j++) {
+      const [x, y] = project(H, u + i * half / K, v + j * half / K), X = Math.round(x), Y = Math.round(y);
+      if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+      const o = (Y * w + X) * 4;
+      R.push(px[o]);
+      G.push(px[o + 1]);
+      B.push(px[o + 2]);
+    }
+    if (R.length < 20) return null;
+    const c = [med(R), med(G), med(B)];
+    const sp = (a) => a[Math.floor(a.length * 0.9)] - a[Math.floor(a.length * 0.1)];
+    return [c[0], c[1], c[2], Math.max(sp(R), sp(G), sp(B))];
+  }
+  function squareness(H, w, h) {
+    let best = 9;
+    for (const k of [0.7, 0.9, 1.15, 1.5, 2.2]) {
+      const f = k * Math.max(w, h);
+      const a = [(H[0] - w / 2 * H[6]) / f, (H[3] - h / 2 * H[6]) / f, H[6]], b = [(H[1] - w / 2 * H[7]) / f, (H[4] - h / 2 * H[7]) / f, H[7]];
+      const la = Math.hypot(...a), lb = Math.hypot(...b);
+      const m = Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (la * lb) + Math.abs(Math.log(la / lb));
+      if (m < best) best = m;
+    }
+    return best;
+  }
+  function toFace(list, cells, N, px, w, h) {
+    const all = [...cells.values()];
+    let u0 = 99, u1 = -99, v0 = 99, v1 = -99;
+    for (const c of all) {
+      if (c.u < u0) u0 = c.u;
+      if (c.u > u1) u1 = c.u;
+      if (c.v < v0) v0 = c.v;
+      if (c.v > v1) v1 = c.v;
+    }
+    if (u1 - u0 + 1 < N || v1 - v0 + 1 < N) return null;
+    let best = null, second = null;
+    for (let u = u0; u + N - 1 <= u1; u++) for (let v = v0; v + N - 1 <= v1; v++) {
+      const inside = all.filter((c) => c.u >= u && c.u < u + N && c.v >= v && c.v < v + N);
+      if (inside.length < MIN_FOUND[N]) continue;
+      let open = false;
+      for (const k of [0, N - 1]) if (!inside.some((c) => c.u - u === k) || !inside.some((c) => c.v - v === k)) open = true;
+      if (open) continue;
+      const pts2 = inside.map((c) => [c.u - u, c.v - v, list[c.i].x, list[c.i].y]);
+      const H = fitPerspective(pts2);
+      if (!H) continue;
+      const cell = Math.sqrt(Math.abs(cross3(project(H, 0, 0), project(H, N - 1, 0), project(H, 0, N - 1)))) / (N - 1);
+      let err = 0;
+      for (const [a, b, x, y] of pts2) {
+        const [X, Y] = project(H, a, b);
+        err += (X - x) ** 2 + (Y - y) ** 2;
+      }
+      err = Math.sqrt(err / pts2.length) / cell;
+      if (!(err < 0.09)) continue;
+      const bent = squareness(H, w, h);
+      if (N === 2) {
+        let lo = 9, hi = 0;
+        for (const c of inside) {
+          const a = c.u - u, b = c.v - v, o = project(H, a, b), fill = list[c.i].area / Math.abs(cross3(o, project(H, a + 0.5, b), project(H, a, b + 0.5)) * 4);
+          if (fill < lo) lo = fill;
+          if (fill > hi) hi = fill;
+        }
+        if (lo < 0.42 || hi > 1.1 || hi > lo * 1.45 || bent > 0.22) continue;
+      }
+      const f = { N, H, cell, err, bent, found: inside.length, has: new Set(pts2.map(([a, b]) => a + "," + b)), score: inside.length - 15 * err - 7 * bent };
+      if (!best || f.score > best.score) {
+        second = best;
+        best = f;
+      } else if (!second || f.score > second.score) second = f;
+    }
+    if (!best || best.bent > maxBent(N, best.found) || second && second.score > best.score - 0.6) return null;
+    return best;
+  }
+  var cross3 = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  function upright(f) {
+    const n = f.N - 1, at = (u, v) => project(f.H, u, v);
+    let best = null;
+    for (let r = 0; r < 4; r++) for (const flip of [0, 1]) {
+      const map = (row, col) => {
+        let a = col, b = row;
+        for (let k = 0; k < r; k++) [a, b] = [n - b, a];
+        return flip ? [b, a] : [a, b];
+      };
+      const tl = at(...map(0, 0)), tr = at(...map(0, n)), bl = at(...map(n, 0));
+      if (cross3(tl, tr, bl) <= 0) continue;
+      const dx = tr[0] - tl[0], dy = tr[1] - tl[1], s = dx / Math.hypot(dx, dy) - (bl[1] - tl[1] < 0 ? 1 : 0);
+      if (!best || s > best.s) best = { s, map };
+    }
+    return best.map;
+  }
+  function detectFaces(px, w, h, N, opts = {}) {
+    const b = buffers(w * h);
+    edges(px, w, h, b);
+    const minA = opts.minArea || 45, maxA = w * h / (N * N * 0.9);
+    const faces = [];
+    for (const T2 of STRENGTHS) {
+      const list = [];
+      patches(w, h, T2, b, minA, maxA, list);
+      if (list.length < MIN_FOUND[N] || list.length > 900) continue;
+      faces.push(...grids(list, N, px, w, h));
+    }
+    faces.sort((p, q) => q.score - p.score);
+    const out = [];
+    for (const f of faces) {
+      const c = project(f.H, (N - 1) / 2, (N - 1) / 2);
+      if (out.some((o) => Math.hypot(o.mid[0] - c[0], o.mid[1] - c[1]) < Math.max(o.cell, f.cell) * N * 0.45)) continue;
+      f.mid = c;
+      const done = finish(f, px, w, h);
+      if (done) out.push(done);
+      if (out.length === 3) break;
+    }
+    return out;
+  }
+  function grids(list, N, px, w, h) {
+    const out = [], tried = /* @__PURE__ */ new Set();
+    const order = list.map((_, i) => i).sort((i, j) => list[j].area - list[i].area);
+    const taken = new Uint8Array(list.length);
+    for (const i of order) {
+      if (taken[i]) continue;
+      const p = list[i], size = Math.sqrt(p.area);
+      const near = [];
+      for (let j = 0; j < list.length; j++) {
+        if (j === i || taken[j]) continue;
+        const q = list[j], dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy);
+        if (d > size * 3 || d < size * 0.5 || q.area > p.area * 1.9 || p.area > q.area * 1.9) continue;
+        near.push([dx, dy, d, j]);
+      }
+      near.sort((s, t) => s[2] - t[2]);
+      near.length = Math.min(near.length, 8);
+      let best = null;
+      for (let s = 0; s < near.length; s++) for (let t = s + 1; t < near.length; t++) {
+        let a = near[s], c = near[t];
+        const D = a[0] * c[1] - a[1] * c[0], sin = Math.abs(D) / (a[2] * c[2]);
+        if (sin < 0.5) continue;
+        const fill = (size + 2) ** 2 / Math.abs(D);
+        if (fill < 0.5 || fill > 1.35) continue;
+        if (cellMisfit(p, a, c) > 0.45) continue;
+        const key = [i, a[3], c[3]].join();
+        if (tried.has(key)) continue;
+        tried.add(key);
+        const cells = grow(list, i, [a[0], a[1]], [c[0], c[1]], N);
+        if (cells.size < MIN_FOUND[N] || best && cells.size <= best.size) continue;
+        const f = toFace(list, cells, N, px, w, h);
+        if (f) {
+          f.members = [...cells.values()].map((x) => x.i);
+          best = { size: cells.size, f };
+        }
+      }
+      if (best) {
+        out.push(best.f);
+        for (const m of best.f.members) taken[m] = 1;
+      }
+    }
+    return out;
+  }
+  function finish(f, px, w, h) {
+    const N = f.N, map = upright(f), n = N - 1;
+    const pts2 = [];
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+      const [u, v] = map(r, c), [x, y] = project(f.H, u, v);
+      pts2.push([c, r, x, y]);
+    }
+    const H = fitPerspective(pts2);
+    if (!H) return null;
+    const cells = [];
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+      const [u, v] = map(r, c), col = cellColour(px, w, h, H, c, r, 0.24), [x, y] = project(H, c, r);
+      if (!col) return null;
+      cells.push({ rgb: col.slice(0, 3), rough: col[3], ok: f.has.has(u + "," + v) && col[3] < 90, x, y });
+    }
+    const corners = [[-0.5, -0.5], [n + 0.5, -0.5], [n + 0.5, n + 0.5], [-0.5, n + 0.5]].map(([a, c]) => project(H, a, c));
+    if (looksLikeNothing(cells)) return null;
+    return { N, H, cell: f.cell, found: f.found, err: f.err, bent: f.bent, corners, mid: f.mid, cells };
+  }
+  function looksLikeNothing(cells) {
+    let vivid = 0, dark = 0;
+    for (const { rgb } of cells) {
+      const hi = Math.max(...rgb), lo = Math.min(...rgb);
+      if (hi - lo > 45 && (hi - lo) / hi > 0.28) vivid++;
+      if (hi < 45) dark++;
+    }
+    if (dark > cells.length / 3) return true;
+    if (vivid) return false;
+    return cells.filter(({ rgb }) => Math.max(...rgb) > 120).length < cells.length;
+  }
+
+  // src/decode.js
+  var CAP = 40;
+  var MIRROR = 4;
+  var FAINT = 0.12;
+  var TURNED = /* @__PURE__ */ new Map();
+  function turned(N) {
+    if (!TURNED.has(N)) {
+      const out = [Array.from({ length: N * N }, (_, i) => i)];
+      for (let r = 1; r < 4; r++) out.push(out[r - 1].map((i) => {
+        const y = i / N | 0, x = i % N;
+        return x * N + (N - 1 - y);
+      }));
+      TURNED.set(N, out);
+    }
+    return TURNED.get(N);
+  }
+  function inv3([a, b, c, d, e, f]) {
+    const A = d * f - e * e, B = c * e - b * f, C = b * e - c * d, det = a * A + b * B + c * C;
+    return [A / det, B / det, C / det, (a * f - c * c) / det, (b * c - a * e) / det, (a * d - b * b) / det];
+  }
+  var PRIOR_COV = [130, 0, 0, 45, 0, 60];
+  var maha = (p, m, W) => {
+    const x = p[0] - m[0], y = p[1] - m[1], z = p[2] - m[2];
+    return W[0] * x * x + W[3] * y * y + W[5] * z * z + 2 * (W[1] * x * y + W[2] * x * z + W[4] * y * z);
+  };
+  function cellCosts(labs, wts, means, W) {
+    const S = labs[0].length, out = new Float64Array(labs.length * S * 6);
+    labs.forEach((side, v) => side.forEach((l, k) => {
+      const o = (v * S + k) * 6;
+      for (let c = 0; c < 6; c++) out[o + c] = Math.min(CAP, maha(l, means[c], W)) * wts[v][k];
+    }));
+    return out;
+  }
+  function placeCorners(cost, back) {
+    const INF = 1e18, dp = new Float64Array(256 * 6).fill(INF);
+    dp[0] = 0;
+    for (let m = 0; m < 255; m++) {
+      let i = 0;
+      for (let t = m; t; t &= t - 1) i++;
+      for (let st = 0; st < 6; st++) {
+        const base = dp[m * 6 + st];
+        if (base >= INF) continue;
+        const par = st >= 3 ? 1 : 0, tw = st % 3;
+        for (let j = 0, over = 0; j < 8; j++) {
+          if (m >> j & 1) continue;
+          over = 0;
+          for (let t = m >> j + 1; t; t &= t - 1) over ^= 1;
+          const p2 = par ^ over, m2 = (m | 1 << j) * 6;
+          for (let o = 0; o < 3; o++) {
+            const s2 = m2 + p2 * 3 + (tw + o) % 3, v = base + cost[i * 24 + j * 3 + o];
+            if (v < dp[s2]) {
+              dp[s2] = v;
+              if (back) back[s2] = (m * 6 + st) * 24 + j * 3 + o;
+            }
+          }
+        }
+      }
+    }
+    return dp.subarray(255 * 6);
+  }
+  var PAR12 = new Uint8Array(4096);
+  for (let i = 1; i < 4096; i++) PAR12[i] = PAR12[i >> 1] ^ i & 1;
+  var BITS12 = new Uint8Array(4096);
+  for (let i = 1; i < 4096; i++) BITS12[i] = BITS12[i >> 1] + (i & 1);
+  function placeEdges(cost, back) {
+    const dp = new Float64Array(4096 * 4).fill(1e18);
+    dp[0] = 0;
+    for (let m = 0; m < 4095; m++) {
+      const i = BITS12[m] * 24;
+      const a = m * 4, b0 = dp[a], b1 = dp[a + 1], b2 = dp[a + 2], b3 = dp[a + 3];
+      for (let j = 0; j < 12; j++) {
+        if (m >> j & 1) continue;
+        const over = PAR12[m >> j + 1] * 2, m2 = (m | 1 << j) * 4, c0 = cost[i + j * 2], c1 = cost[i + j * 2 + 1];
+        const put2 = (from, base, par, fl) => {
+          let s = m2 + (par ^ over) + fl, v = base + c0;
+          if (v < dp[s]) {
+            dp[s] = v;
+            if (back) back[s] = (a + from) * 24 + j * 2;
+          }
+          s = m2 + (par ^ over) + (fl ^ 1);
+          v = base + c1;
+          if (v < dp[s]) {
+            dp[s] = v;
+            if (back) back[s] = (a + from) * 24 + j * 2 + 1;
+          }
+        };
+        put2(0, b0, 0, 0);
+        put2(1, b1, 0, 1);
+        put2(2, b2, 2, 0);
+        put2(3, b3, 2, 1);
+      }
+    }
+    return dp.subarray(4095 * 4);
+  }
+  var GEO = /* @__PURE__ */ new Map();
+  function geo(N) {
+    if (GEO.has(N)) return GEO.get(N);
+    const P4 = puzzle(N), S = N * N, solved = P4.solvedState(), split = (i) => [i / S | 0, i % S];
+    const inv = turned(N).map((t) => {
+      const a = new Int16Array(S);
+      t.forEach((to, k) => {
+        a[to] = k;
+      });
+      return a;
+    });
+    const g = {
+      P: P4,
+      S,
+      inv,
+      corners: P4.CORNER_FACELETS.map((a) => a.map(split)),
+      edges: N === 3 ? EDGE_FACELETS.map((a) => a.map(split)) : [],
+      wings: P4.WINGS.map((a) => a.map(split)),
+      wingColours: P4.WINGS.map(([a, b]) => [solved[a], solved[b]]),
+      middles: P4.CENTRES
+    };
+    GEO.set(N, g);
+    return g;
+  }
+  function cornerTables(g, cc, at) {
+    const { S, inv, corners } = g, tab2 = [], low = [];
+    corners.forEach((fl) => {
+      const T2 = new Float64Array(64 * 24), L = new Float64Array(64);
+      const pick = fl.map(([face, pos]) => [0, 1, 2, 3].map((r) => (at[face] * S + inv[r][pos]) * 6));
+      for (let q = 0; q < 64; q++) {
+        const o = [pick[0][q >> 4], pick[1][q >> 2 & 3], pick[2][q & 3]];
+        let best = 1e9;
+        for (let j = 0; j < 8; j++) for (let t = 0; t < 3; t++) {
+          const c = CORNER_COLORS[j], v = cc[o[t] + c[0]] + cc[o[(t + 1) % 3] + c[1]] + cc[o[(t + 2) % 3] + c[2]];
+          T2[q * 24 + j * 3 + t] = v;
+          if (v < best) best = v;
+        }
+        L[q] = best;
+      }
+      tab2.push(T2);
+      low.push(L);
+    });
+    return { tab: tab2, low };
+  }
+  function edgeTables(g, cc, at) {
+    const { S, inv, edges: edges2 } = g, tab2 = [], low = [];
+    edges2.forEach((fl) => {
+      const T2 = new Float64Array(16 * 24), L = new Float64Array(16);
+      const pick = fl.map(([face, pos]) => [0, 1, 2, 3].map((r) => (at[face] * S + inv[r][pos]) * 6));
+      for (let q = 0; q < 16; q++) {
+        const a = pick[0][q >> 2], b = pick[1][q & 3];
+        let best = 1e9;
+        for (let j = 0; j < 12; j++) {
+          const [x, y] = EDGE_COLORS[j], v0 = cc[a + x] + cc[b + y], v1 = cc[a + y] + cc[b + x];
+          T2[q * 24 + j * 2] = v0;
+          T2[q * 24 + j * 2 + 1] = v1;
+          best = Math.min(best, v0, v1);
+        }
+        L[q] = best;
+      }
+      tab2.push(T2);
+      low.push(L);
+    });
+    return { tab: tab2, low };
+  }
+  var KEEP = 6;
+  function fitAll(g, cc, ats, bias, only, firstFixed) {
+    const { corners, edges: edges2 } = g, list = [], tabs = /* @__PURE__ */ new Map(), r = [0, 0, 0, 0, 0, 0];
+    const tablesOf = (at) => {
+      let t = tabs.get(at);
+      if (!t) {
+        t = { C: cornerTables(g, cc, at), E: edges2.length ? edgeTables(g, cc, at) : null };
+        tabs.set(at, t);
+      }
+      return t;
+    };
+    const bound = (at, t, r2) => {
+      let b = bias(at, r2);
+      for (let i = 0; i < 8; i++) {
+        const c = corners[i];
+        b += t.C.low[i][r2[c[0][0]] * 16 + r2[c[1][0]] * 4 + r2[c[2][0]]];
+      }
+      if (t.E) for (let i = 0; i < 12; i++) {
+        const e = edges2[i];
+        b += t.E.low[i][r2[e[0][0]] * 4 + r2[e[1][0]]];
+      }
+      return b;
+    };
+    if (only) for (const o of only) list.push([bound(o.at, tablesOf(o.at), o.r), o.at, o.r]);
+    else {
+      let cut = 1e9;
+      for (const at of ats) {
+        const t = tablesOf(at);
+        for (let q = 0; q < 4096; q++) {
+          for (let f = 0; f < 6; f++) r[f] = q >> 2 * f & 3;
+          if (firstFixed && r[2]) continue;
+          const b = bound(at, t, r);
+          if (b < cut) {
+            list.push([b, at, r.slice()]);
+            if (b + 80 < cut) cut = b + 80;
+          }
+        }
+      }
+    }
+    list.sort((p, q) => p[0] - q[0]);
+    const top = [];
+    let tried = 0;
+    for (const [b, at, r2] of list) {
+      if (top.length && b >= (top.length < KEEP ? top[0].cost + 30 : top[KEEP - 1].cost)) break;
+      if (++tried > 40) break;
+      const t = tabs.get(at), cost = new Float64Array(192);
+      for (let i = 0; i < 8; i++) {
+        const [[x], [y], [z]] = corners[i], o = (r2[x] * 16 + r2[y] * 4 + r2[z]) * 24;
+        for (let k = 0; k < 24; k++) cost[i * 24 + k] = t.C.tab[i][o + k];
+      }
+      const dc = placeCorners(cost, null), extra = bias(at, r2);
+      let c0 = dc[0], c1 = dc[3], ecost = null;
+      if (t.E) {
+        ecost = new Float64Array(288);
+        for (let i = 0; i < 12; i++) {
+          const [[x], [y]] = edges2[i], o = (r2[x] * 4 + r2[y]) * 24;
+          for (let k = 0; k < 24; k++) ecost[i * 24 + k] = t.E.tab[i][o + k];
+        }
+        const de = placeEdges(ecost, null);
+        c0 += de[0];
+        c1 += de[2];
+      }
+      top.push({ cost: Math.min(c0, c1) + extra, par: c1 < c0 ? 1 : 0, at, r: r2, ccost: cost, ecost });
+      top.sort((p, q) => p.cost - q.cost);
+      if (top.length > KEEP + 6) top.length = KEEP + 6;
+    }
+    return top;
+  }
+  function readPieces(fit) {
+    const back = new Int32Array(256 * 6), cp = [], co = [], ep = [], eo = [];
+    placeCorners(fit.ccost, back);
+    let s = 255 * 6 + fit.par * 3;
+    for (let i = 7; i >= 0; i--) {
+      const v = back[s], k = v % 24;
+      cp[i] = k / 3 | 0;
+      co[i] = k % 3;
+      s = (v - k) / 24;
+    }
+    if (fit.ecost) {
+      const b2 = new Int32Array(4096 * 4);
+      placeEdges(fit.ecost, b2);
+      s = 4095 * 4 + fit.par * 2;
+      for (let i = 11; i >= 0; i--) {
+        const v = b2[s], k = v % 24;
+        ep[i] = k >> 1;
+        eo[i] = k & 1;
+        s = (v - k) / 24;
+      }
+    }
+    return { cp, co, ep, eo };
+  }
+  function marginOf(fit, pc, N) {
+    const { ccost, ecost } = fit, { cp, co, ep, eo } = pc;
+    const C = (i, j, o) => ccost[i * 24 + j * 3 + o] - ccost[i * 24 + cp[i] * 3 + co[i]];
+    let best = 1e9;
+    const least = (a) => {
+      for (const v of a) if (v < best) best = v;
+    };
+    for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) if (i !== j) least([C(i, cp[i], (co[i] + 1) % 3) + C(j, cp[j], (co[j] + 2) % 3)]);
+    const swapC = (i, j) => {
+      let b = 1e9;
+      const t = co[i] + co[j];
+      for (let a = 0; a < 3; a++) b = Math.min(b, C(i, cp[j], a) + C(j, cp[i], (t - a + 6) % 3));
+      return b;
+    };
+    let sc = 1e9;
+    for (let i = 0; i < 8; i++) for (let j = i + 1; j < 8; j++) sc = Math.min(sc, swapC(i, j));
+    for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) for (let k = 0; k < 8; k++) {
+      if (i === j || j === k || i === k || i > j || i > k) continue;
+      const t = co[i] + co[j] + co[k];
+      for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) least([C(i, cp[j], a) + C(j, cp[k], b) + C(k, cp[i], (t - a - b + 6) % 3)]);
+    }
+    if (N !== 3) return Math.min(best, sc);
+    const E = (i, j, o) => ecost[i * 24 + j * 2 + o] - ecost[i * 24 + ep[i] * 2 + eo[i]];
+    const flips = Array.from({ length: 12 }, (_, i) => E(i, ep[i], eo[i] ^ 1)).sort((a, b) => a - b);
+    least([flips[0] + flips[1]]);
+    let se = 1e9;
+    for (let i = 0; i < 12; i++) for (let j = i + 1; j < 12; j++) for (let a = 0; a < 2; a++) se = Math.min(se, E(i, ep[j], a) + E(j, ep[i], eo[i] + eo[j] + a & 1));
+    least([sc + se]);
+    for (let i = 0; i < 12; i++) for (let j = i + 1; j < 12; j++) for (let k = i + 1; k < 12; k++) {
+      if (j === k) continue;
+      const t = eo[i] + eo[j] + eo[k];
+      for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) least([E(i, ep[j], a) + E(j, ep[k], b) + E(k, ep[i], t + a + b & 1)]);
+    }
+    return best;
+  }
+  function fitInner(g, cc, at, r) {
+    const { S, inv, wings, wingColours, middles } = g, cell = (face, pos) => (at[face] * S + inv[r[face]][pos]) * 6;
+    const wc = wings.map(([[fa, pa], [fb, pb]]) => {
+      const a = cell(fa, pa), b = cell(fb, pb);
+      return wingColours.map(([x, y]) => cc[a + x] + cc[b + y]);
+    });
+    const wp = hungarian(wc);
+    const mc = middles.map((i) => {
+      const o = cell(i / S | 0, i % S), row = [];
+      for (let c = 0; c < 6; c++) for (let k = 0; k < 4; k++) row.push(cc[o + c]);
+      return row;
+    });
+    const mp = Array.from(hungarian(mc), (c) => c >> 2);
+    let cost = 0;
+    wp.forEach((w, s) => {
+      cost += wc[s][w];
+    });
+    mp.forEach((c, k) => {
+      cost += mc[k][c * 4];
+    });
+    let margin = 1e9;
+    for (let i = 0; i < 24; i++) for (let j = i + 1; j < 24; j++) {
+      margin = Math.min(margin, wc[i][wp[j]] + wc[j][wp[i]] - wc[i][wp[i]] - wc[j][wp[j]]);
+      if (mp[i] !== mp[j]) margin = Math.min(margin, mc[i][mp[j] * 4] + mc[j][mp[i] * 4] - mc[i][mp[i] * 4] - mc[j][mp[j] * 4]);
+    }
+    return { cost, wp, mp, margin };
+  }
+  var PERMS6 = (() => {
+    const out = [];
+    const go = (a, left) => {
+      if (!left.length) out.push(a);
+      left.forEach((x, i) => go([...a, x], left.filter((_, k) => k !== i)));
+    };
+    go([], [0, 1, 2, 3, 4, 5]);
+    return out;
+  })();
+  function evenLight(obs, wts, labels) {
+    const sum = Array.from({ length: 6 }, () => [0, 0, 0, 1e-9]);
+    obs.forEach((side, v) => side.forEach((p, k) => {
+      const m = sum[labels[v][k]], w = wts[v][k];
+      for (let c = 0; c < 3; c++) m[c] += w * p[c];
+      m[3] += w;
+    }));
+    let true6 = sum.map((m) => [m[0] / m[3], m[1] / m[3], m[2] / m[3]]), gain = [];
+    for (let it = 0; it < 3; it++) {
+      gain = obs.map((side, v) => {
+        let num = 0.12, den = 0.12;
+        side.forEach((p, k) => {
+          const t = true6[labels[v][k]], w = wts[v][k];
+          for (let c = 0; c < 3; c++) {
+            num += w * p[c] * t[c];
+            den += w * t[c] * t[c];
+          }
+        });
+        const b = num / den;
+        return [0, 1, 2].map((c) => {
+          let n = 0.6 * b, d = 0.6;
+          side.forEach((p, k) => {
+            const t = true6[labels[v][k]], w = wts[v][k];
+            n += w * p[c] * t[c];
+            d += w * t[c] * t[c];
+          });
+          return Math.max(0.1, n / d);
+        });
+      });
+      for (let c = 0; c < 3; c++) {
+        const a = gain.reduce((x, y) => x + y[c], 0) / gain.length;
+        for (const y of gain) y[c] /= a;
+      }
+      const s2 = Array.from({ length: 6 }, () => [0, 0, 0, 1e-9]);
+      obs.forEach((side, v) => side.forEach((p, k) => {
+        const m = s2[labels[v][k]], w = wts[v][k];
+        for (let c = 0; c < 3; c++) m[c] += w * p[c] / gain[v][c];
+        m[3] += w;
+      }));
+      true6 = s2.map((m) => [m[0] / m[3], m[1] / m[3], m[2] / m[3]]);
+    }
+    return gain;
+  }
+  function learnColours(labs, wts, labels, old) {
+    const means = old.map((m, c) => {
+      const s = [0, 0, 0];
+      let n2 = 0;
+      labs.forEach((side, v) => side.forEach((l, k) => {
+        if (labels[v][k] === c) {
+          const w = wts[v][k] / (1 + Math.hypot(l[0] - m[0], l[1] - m[1], l[2] - m[2]) / 40);
+          n2 += w;
+          for (let i = 0; i < 3; i++) s[i] += w * l[i];
+        }
+      }));
+      return n2 > 0.5 ? s.map((x) => x / n2) : m;
+    });
+    const cov = PRIOR_COV.map((x) => x * 14);
+    let n = 14;
+    labs.forEach((side, v) => side.forEach((l, k) => {
+      const m = means[labels[v][k]], d = [l[0] - m[0], l[1] - m[1], l[2] - m[2]], w = wts[v][k] * Math.min(1, 900 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + 1));
+      cov[0] += w * d[0] * d[0];
+      cov[1] += w * d[0] * d[1];
+      cov[2] += w * d[0] * d[2];
+      cov[3] += w * d[1] * d[1];
+      cov[4] += w * d[1] * d[2];
+      cov[5] += w * d[2] * d[2];
+      n += w;
+    }));
+    return { means, W: inv3(cov.map((x) => x / n)) };
+  }
+  var W0 = inv3(PRIOR_COV);
+  var nameCost = (means) => means.reduce((a, m, c) => a + nameDist(m, PROTOS[c]), 0);
+  function readCube(views, N, opts = {}) {
+    const g = geo(N), S = N * N;
+    if (views.length !== 6) return null;
+    const lookAt = (flip) => {
+      const at = (k) => flip ? k - k % N + N - 1 - k % N : k, order2 = Array.from({ length: S }, (_, k) => at(k));
+      const obs = views.map((v) => order2.map((k) => v.rgbs[k].map(lin)));
+      const wts = views.map((v) => order2.map((k) => v.wts ? Math.max(FAINT, Math.min(1, v.wts[k])) : 1));
+      return { flip, obs, wts, labs0: obs.map((side) => side.map(linToLab)) };
+    };
+    const back = opts.guide && opts.guide.map((x) => x.face);
+    const plans = !opts.guide ? [] : (N === 3 ? g.P.ROTATIONS : g.P.ROTATIONS.slice(0, 1)).map((R) => {
+      const p = { side: [], turn: [] };
+      opts.guide.forEach(({ face, turn }, v) => {
+        const t = turned(N)[turn || 0], to = R.dest[face * S + t[0]], to1 = R.dest[face * S + t[1]], f = to / S | 0;
+        p.side[f] = v;
+        p.turn[f] = turn == null ? -1 : turned(N).findIndex((u) => u[0] === to % S && u[1] === to1 % S);
+      });
+      return p;
+    });
+    const bias = (at, r) => {
+      let least = plans.length ? 99 : 0;
+      for (const p of plans) {
+        let b = 0;
+        for (let f = 0; f < 6; f++) {
+          if (at[f] !== p.side[f]) b += 4;
+          if (p.turn[f] >= 0 && r[f] !== p.turn[f]) b += 4;
+        }
+        if (b < least) least = b;
+      }
+      return least;
+    };
+    const solveFor = (cc, ats, only) => {
+      const top = fitAll(g, cc, ats, bias, only, N !== 3);
+      if (N === 4) {
+        for (const t of top) {
+          t.inner = fitInner(g, cc, t.at, t.r);
+          t.cost += t.inner.cost;
+        }
+        top.sort((p, q) => p.cost - q.cost);
+      }
+      return top.slice(0, KEEP);
+    };
+    const toFacelets = (fit) => {
+      const pc = readPieces(fit), f = new Uint8Array(6 * S);
+      g.corners.forEach((fl, i) => {
+        for (let k = 0; k < 3; k++) {
+          const [face, pos] = fl[(k + pc.co[i]) % 3];
+          f[face * S + pos] = CORNER_COLORS[pc.cp[i]][k];
+        }
+      });
+      g.edges.forEach((fl, i) => {
+        for (let k = 0; k < 2; k++) {
+          const [face, pos] = fl[(k + pc.eo[i]) % 2];
+          f[face * S + pos] = EDGE_COLORS[pc.ep[i]][k];
+        }
+      });
+      if (N === 3) for (let c = 0; c < 6; c++) f[c * 9 + 4] = c;
+      if (fit.inner) {
+        g.wings.forEach((fl, i) => fl.forEach(([face, pos], k) => {
+          f[face * S + pos] = g.wingColours[fit.inner.wp[i]][k];
+        }));
+        g.middles.forEach((i, k) => {
+          f[i] = fit.inner.mp[k];
+        });
+      }
+      return { f, pc };
+    };
+    const labelsOf = (fit, f) => views.map((_, v) => {
+      const face = fit.at.indexOf(v), t = turned(N)[fit.r[face]];
+      return Array.from({ length: S }, (_2, k) => f[face * S + t[k]]);
+    });
+    const refine = (run, rounds) => {
+      const { obs, wts, flip } = run.seen;
+      for (; run.it < rounds && !run.done; run.it++) {
+        const top = solveFor(cellCosts(run.labs, wts, run.means, run.W), run.ats, run.top);
+        const { f, pc } = toFacelets(top[0]), labels = labelsOf(top[0], f);
+        run.done = !!run.labels && labels.every((a, v) => a.every((x, k) => x === run.labels[v][k]));
+        Object.assign(run, { top, f, pc, labels });
+        if (run.done) break;
+        const gain = evenLight(obs, wts, labels);
+        run.labs = obs.map((side, v) => side.map((p) => linToLab(p.map((x, c) => x / gain[v][c]))));
+        Object.assign(run, learnColours(run.labs, wts, labels, run.means));
+      }
+      let cost = 0, n = 0;
+      run.labs.forEach((side, v) => side.forEach((l, k) => {
+        cost += wts[v][k] * Math.min(CAP, maha(l, run.means[run.labels[v][k]], W0));
+        n += wts[v][k];
+      }));
+      run.cost = cost / n;
+      run.score = cost + (flip ? MIRROR : 0) + nameCost(run.means) + bias(run.top[0].at, run.top[0].r);
+      return run;
+    };
+    const begin = (seen, ats, means) => ({ seen, ats, means, W: W0, labs: seen.labs0, it: 0, top: null, labels: null });
+    const starts = [];
+    for (const seen of opts.mirrored == null ? [lookAt(false), lookAt(true)] : [lookAt(opts.mirrored)]) {
+      const { labs0 } = seen;
+      if (N === 3) {
+        const mid = labs0.map((s) => s[4]), D = mid.map((m) => PROTOS.map((p) => nameDist(m, p)));
+        const ranked = PERMS6.map((p) => [p.reduce((a, c, v) => a + D[v][c], 0), p]).sort((a, b) => a[0] - b[0]);
+        for (const [c, p] of ranked.slice(0, 6)) {
+          if (starts.length > 1 && c > ranked[0][0] + 45) break;
+          const at = [], means = [];
+          p.forEach((colour, v) => {
+            at[colour] = v;
+            means[colour] = mid[v];
+          });
+          starts.push(begin(seen, [at], means));
+        }
+      } else {
+        const flat = labs0.flat(), near = flat.map((l) => {
+          let b = 0;
+          for (let c = 1; c < 6; c++) if (nameDist(l, PROTOS[c]) < nameDist(l, PROTOS[b])) b = c;
+          return b;
+        });
+        const first = PROTOS.map((p, c) => meanOf(flat, near, c) || p), { means: grp } = settle(flat, first, S, null);
+        const D = grp.map((m) => PROTOS.map((p) => nameDist(m, p)));
+        const ranked = PERMS6.map((p) => [p.reduce((a, c, i) => a + D[i][c], 0), p]).sort((a, b) => a[0] - b[0]);
+        let ats = PERMS6.filter((p) => p[2] === 0);
+        if (back) {
+          const want = [0, 1, 2, 3, 4, 5].map((f) => back.indexOf(f));
+          ats = ats.sort((a, b) => a.filter((v, f) => v !== want[f]).length - b.filter((v, f) => v !== want[f]).length);
+        }
+        for (const [c, p] of ranked.slice(0, 4)) {
+          if (starts.length && c > ranked[0][0] + 25) break;
+          const means = [];
+          p.forEach((colour, i) => {
+            means[colour] = grp[i];
+          });
+          starts.push(begin(seen, ats, means));
+        }
+      }
+    }
+    const order = (l) => l.sort((p, q) => p.score - q.score);
+    let runs = order(starts.map((s) => refine(s, 1)));
+    runs = order(runs.filter((r, i) => i < 4 && r.score < runs[0].score + 120).map((s) => refine(s, 5)));
+    const best = runs[0], differs = (f) => f.some((x, i) => x !== best.f[i]);
+    let margin = marginOf(best.top[0], best.pc, N);
+    if (N === 4) margin = Math.min(margin, best.top[0].inner.margin);
+    for (const r of runs.slice(1)) if (differs(r.f)) margin = Math.min(margin, r.score - best.score);
+    for (const t of best.top.slice(1)) if (t.cost - best.top[0].cost < margin && differs(toFacelets(t).f)) margin = Math.min(margin, t.cost - best.top[0].cost);
+    return {
+      f: best.f,
+      cost: best.cost,
+      margin,
+      mirrored: best.seen.flip,
+      means: best.means,
+      W: best.W,
+      sure: best.cost < 2.8 && margin > (bias(best.top[0].at, best.top[0].r) === 0 && plans.length ? 3.5 : 8),
+      views: views.map((_, v) => {
+        const face = best.top[0].at.indexOf(v);
+        return { face, turn: best.top[0].r[face] };
+      })
+    };
+  }
+
+  // src/scanner.js
+  var NEED = 3;
+  var LEAST = { 2: 4, 3: 8, 4: 14 };
+  var GUIDE = [{ face: 2, turn: 0 }, { face: 1, turn: 0 }, { face: 5, turn: 0 }, { face: 4, turn: 0 }, { face: 0, turn: null }, { face: 3, turn: null }];
+  var mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+  function compare(a, b, N, r) {
+    const t = turned(N)[r], S = N * N;
+    let num = 0, den = 0;
+    const A = a.map((c) => c.map(lin)), B = new Array(S);
+    b.forEach((c, k) => {
+      B[t[k]] = c.map(lin);
+    });
+    for (let k = 0; k < S; k++) for (let c = 0; c < 3; c++) {
+      num += A[k][c] * B[k][c];
+      den += B[k][c] * B[k][c];
+    }
+    const g = Math.max(0.4, Math.min(2.5, num / (den + 1e-9)));
+    const d = A.map((p, k) => dist(linToLab(p), linToLab(B[k].map((v) => v * g))));
+    const by = d.slice().sort((x, y) => x - y);
+    return { mean: mean(d), worst: by[S - 1], close: by.filter((x) => x < 15).length, rest: mean(by.slice(0, Math.ceil(S * 0.75))), mid: N % 2 ? d[(S - 1) / 2] : 99, d };
+  }
+  function createScanner(N) {
+    const S = N * N;
+    let tracks = [], sides = [], result = null, tries = 0;
+    const good = (f) => f.found >= LEAST[N] && f.bent < 0.28 && f.err < 0.05 && f.cell > 7 && f.cells.filter((c) => c.rough > 70).length <= (N === 2 ? 0 : 1);
+    const look2 = (f) => ({ rgbs: f.cells.map((c) => c.rgb), wts: f.cells.map((c) => c.ok ? 1 : 0.15) });
+    function add2(into, l, r = 0, most = 14) {
+      const t = turned(N)[r];
+      l.rgbs.forEach((c, k) => {
+        const votes = into.votes[t[k]], lab = rgbToLab(c);
+        let near = null;
+        for (const v of votes) {
+          v.w *= 1 - 1 / most;
+          const d = dist(v.lab, lab);
+          if (d < 14 && (!near || d < near.d)) near = { v, d };
+        }
+        if (near) {
+          const v = near.v, w = v.w + l.wts[k];
+          v.rgb = v.rgb.map((x, i) => (x * v.w + c[i] * l.wts[k]) / w);
+          v.w = w;
+          v.lab = rgbToLab(v.rgb);
+        } else votes.push({ rgb: c.slice(), lab, w: l.wts[k] });
+        votes.sort((x, y) => y.w - x.w);
+        if (votes.length > 4) votes.length = 4;
+      });
+      into.n++;
+      tally(into);
+      return into;
+    }
+    function tally(s) {
+      s.rgbs = s.votes.map((v) => v[0].rgb);
+      s.wts = s.votes.map((v) => {
+        const all = v.reduce((a, x) => a + x.w, 0);
+        return Math.min(1, v[0].w / 2) * (v[0].w / (all + 1e-9)) ** 2;
+      });
+    }
+    const blank = () => ({ votes: Array.from({ length: S }, () => []), n: 0, doubt: 0 });
+    const copy = (s) => {
+      const c = { votes: s.votes.map((v) => v.map((x) => ({ ...x }))), n: s.n, doubt: 0 };
+      tally(c);
+      return c;
+    };
+    const match = (l, side) => {
+      let best = null;
+      for (let r = 0; r < 4; r++) {
+        const m = compare(side.rgbs, l.rgbs, N, r);
+        if (!best || m.mean < best.mean) best = { ...m, r };
+      }
+      return best;
+    };
+    const isSame = (m) => m.rest < 7 && (N === 3 ? m.close >= 7 && m.mid < 10 : m.close >= (N === 2 ? 4 : 13));
+    function settle2(tr) {
+      let hit = -1, how = null, rival = -1;
+      sides.forEach((s, i) => {
+        const m = match(tr, s);
+        if (isSame(m) && (!how || m.mean < how.mean)) {
+          hit = i;
+          how = m;
+        }
+        if (N === 3 && m.mid < 9) rival = i;
+      });
+      if (hit >= 0) {
+        tr.side = hit;
+        tr.turn = how.r;
+        add2(sides[hit], tr, how.r);
+        return "again";
+      }
+      if (rival >= 0) {
+        const s = sides[rival];
+        if (tr.n < 6) return null;
+        if (s.n >= 6 && sides.length < 6) {
+        } else if (tr.n > s.n || s.doubt > 1) {
+          sides[rival] = { ...copy(tr), alt: s };
+          tr.side = rival;
+          tr.turn = 0;
+          return "better";
+        } else {
+          s.doubt = (s.doubt || 0) + 1;
+          return null;
+        }
+      }
+      if (sides.length >= 6) return null;
+      sides.push(copy(tr));
+      tr.side = sides.length - 1;
+      tr.turn = 0;
+      return "new";
+    }
+    const api = {
+      N,
+      get sides() {
+        return sides;
+      },
+      get result() {
+        return result;
+      },
+      get tracks() {
+        return tracks;
       },
       /**
-       * Colours of an N×N grid inside the guide square, row by row as the camera sees it.
-       * Each cell is the median of its middle, so edges, glare spots and the black gaps count for little.
-       * Returns { rgbs, rough } where rough is how uneven each cell is (high: not a flat sticker).
+       * faces: from detectFaces. t: time in ms. Returns { event, live }: event is 'new' | 'again' | 'better' | 'done' | 'unsure' | null.
        */
-      sample(N) {
-        if (!api.ready) return null;
-        const gd = api.guide(), px = CELL * N;
-        if (canvas.width !== px) {
-          canvas.width = canvas.height = px;
-        }
-        g.drawImage(video, gd.x, gd.y, gd.side, gd.side, 0, 0, px, px);
-        const data = g.getImageData(0, 0, px, px).data;
-        const rgbs = [], rough = [], lo = Math.round(CELL * 0.27), hi = Math.round(CELL * 0.73);
-        const ch = [[], [], []];
-        for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
-          ch[0].length = ch[1].length = ch[2].length = 0;
-          for (let y = r * CELL + lo; y < r * CELL + hi; y++) for (let x = c * CELL + lo; x < c * CELL + hi; x++) {
-            const k = (y * px + x) * 4;
-            ch[0].push(data[k]);
-            ch[1].push(data[k + 1]);
-            ch[2].push(data[k + 2]);
+      frame(faces, t) {
+        let event = null;
+        const next = [];
+        for (const f of faces) {
+          if (!good(f)) continue;
+          const l = look2(f);
+          let tr = null;
+          for (const o of tracks) {
+            if (next.includes(o) || t - o.t > 300 || Math.hypot(o.mid[0] - f.mid[0], o.mid[1] - f.mid[1]) > o.cell * 1.6) continue;
+            const m = compare(o.rgbs, l.rgbs, N, 0);
+            if (m.rest < 9 && m.close >= (N === 2 ? 3 : S - (N === 3 ? 2 : 4))) {
+              tr = o;
+              break;
+            }
           }
-          const med = ch.map((a) => {
-            a.sort((p, q) => p - q);
-            return a[a.length >> 1];
-          });
-          const iq = ch.map((a) => a[Math.floor(a.length * 0.85)] - a[Math.floor(a.length * 0.15)]);
-          rgbs.push(med);
-          rough.push(Math.max(...iq));
+          if (!tr) tr = { ...blank(), t0: t, side: -1, turn: 0 };
+          add2(tr, l, 0, 8);
+          Object.assign(tr, { t, mid: f.mid, cell: f.cell, face: f });
+          next.push(tr);
+          if (tr.n >= NEED && (tr.side < 0 || tr.n % 8 === 0)) {
+            const e = settle2(tr);
+            if (e && (e !== "again" || !event)) event = e;
+          }
         }
-        return { rgbs, rough };
+        for (const o of tracks) if (!next.includes(o) && t - o.t < 300) next.push(o);
+        tracks = next;
+        if (sides.length === 6 && !result && (event === "new" || event === "better" || event === "again" && tries < 40)) {
+          const r = api.read();
+          if (r && r.sure) {
+            result = r;
+            event = "done";
+          } else event = "unsure";
+        }
+        return event;
+      },
+      /** The best reading of what has been seen so far, sure or not. */
+      read() {
+        if (sides.length !== 6) return null;
+        tries++;
+        const once = (list) => readCube(list, N, { guide: GUIDE });
+        let best = once(sides);
+        if (!best || !best.sure) sides.forEach((s, i) => {
+          if (!s.alt || best && best.sure) return;
+          const r = once(sides.map((x, k) => k === i ? s.alt : x));
+          if (r && (!best || r.sure || r.cost < best.cost * 0.6)) best = r;
+        });
+        api.last = best;
+        return best;
+      },
+      /** Take what is in view as a new side, whatever it looks like (two sides of a 2×2 can be alike). */
+      take() {
+        const tr = tracks.find((x) => x.n >= 1);
+        if (!tr || sides.length >= 6) return null;
+        sides.push(copy(tr));
+        tr.side = sides.length - 1;
+        tr.turn = 0;
+        result = null;
+        if (sides.length < 6) return "new";
+        const r = api.read();
+        if (r && r.sure) {
+          result = r;
+          return "done";
+        }
+        return "unsure";
+      },
+      undo() {
+        sides.pop();
+        tracks = [];
+        result = null;
+      },
+      /** The side in view now: { side, turn } or null. */
+      get view() {
+        const tr = tracks.filter((x) => x.side >= 0).sort((a, b) => b.t - a.t || b.cell - a.cell)[0];
+        return tr ? { side: tr.side, turn: tr.turn, t: tr.t } : null;
+      }
+    };
+    return api;
+  }
+
+  // src/follow.js
+  var CAP2 = 25;
+  var GAINS = [0.4, 0.55, 0.75, 1, 1.35, 1.8, 2.4];
+  var FRAMES = { same: 1, path: 3, back: 3, move: 5, two: 9 };
+  var NORMALS5 = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+  var faceOf = (v) => NORMALS5.findIndex((n) => n.every((x, i) => x === v[i]));
+  var neg = (v) => v.map((x) => x ? -x : 0);
+  var NEXT_TO = NORMALS5.map((_, face) => {
+    const { up, right } = faceFrame(face), ring = [right, neg(up), neg(right), up].map(faceOf);
+    return [0, 1, 2, 3].map((r) => [0, 1, 2, 3].map((d) => ring[(d + r) % 4]));
+  });
+  var flipCells = (cells, N) => cells.map((_, k) => cells[k - k % N + N - 1 - k % N]);
+  function createFollower(P4) {
+    const N = P4.N, S = P4.S, T2 = turned(N);
+    let means = PROTOS.map((m) => m.slice()), W = W0, mirrored = false, taught = false;
+    let options = [], forState = null, forRoute = "", last = null, run = { key: "", n: 0 }, misses = 0;
+    const keyOf = (f) => String.fromCharCode(...f);
+    function listOptions(f, route, routeNames, trail) {
+      const seen = /* @__PURE__ */ new Map(), add2 = (g, kind, names, prior, extra) => {
+        const k = keyOf(g);
+        if (!seen.has(k)) seen.set(k, { key: k, f: g, kind, names, prior, ...extra });
+      };
+      add2(f, "same", [], 0);
+      for (let j = 1; j < Math.min(route.length, 4); j++) add2(route[j], "path", routeNames.slice(0, j), j === 1 ? 0.5 : 2 * j, { to: j });
+      for (const t of trail) add2(t.f, "back", t.names, 1.5);
+      const outer = Object.values(P4.MOVES).filter((m) => /^[URFDLB][2']?$/.test(m.name)), all = N === 4 ? Object.values(P4.MOVES).filter((m) => !m.isRotation && !/^3|^[MES]/.test(m.name)) : outer;
+      const half = route.length > 1 ? routeNames[0].replace(/[2']$/, "") : "";
+      for (const m of all) add2(P4.apply(f, m), "move", [m.name], m.base === half ? 2 : 5 + (outer.includes(m) ? 0 : 2));
+      if (route.length > 2) for (const m of outer) add2(P4.apply(route[1], m), "two", [routeNames[0], m.name], 9);
+      if (N < 4) for (const a of outer) {
+        const g = P4.apply(f, a);
+        for (const b of outer) if (b.base !== a.base) add2(P4.apply(g, b), "two", [a.name, b.name], 12);
+      }
+      return [...seen.values()];
+    }
+    function costs(face) {
+      const cells = mirrored ? flipCells(face.cells, N) : face.cells, obs = cells.map((c) => c.rgb.map(lin));
+      let best = null;
+      for (const g of GAINS) {
+        const labs = obs.map((p) => linToLab(p.map((v) => v / g))), cc = new Float64Array(S * 6);
+        let sum = 6 * Math.log(g) ** 2;
+        labs.forEach((l, k) => {
+          const w = cells[k].ok ? 1 : 0.2;
+          let least = 1e9;
+          for (let c = 0; c < 6; c++) {
+            const v = Math.min(CAP2, maha(l, means[c], W)) * w;
+            cc[k * 6 + c] = v;
+            if (v < least) least = v;
+          }
+          sum += least;
+        });
+        if (!best || sum < best.sum) best = { sum, cc, labs };
+      }
+      best.w = cells.reduce((a, c) => a + (c.ok ? 1 : 0.2), 0);
+      return best;
+    }
+    function sideOf(a, b) {
+      const mid = (p, q) => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], k = a.corners;
+      const ds = [mid(k[1], k[2]), mid(k[2], k[3]), mid(k[3], k[0]), mid(k[0], k[1])].map((m) => Math.hypot(m[0] - b.mid[0], m[1] - b.mid[1]));
+      let d = 0;
+      for (let i = 1; i < 4; i++) if (ds[i] < ds[d]) d = i;
+      return mirrored && d % 2 === 0 ? 2 - d : d;
+    }
+    const api = {
+      get taught() {
+        return taught;
+      },
+      get mirrored() {
+        return mirrored;
+      },
+      get view() {
+        return last;
+      },
+      /** Use the colours of a scan. */
+      teach(m) {
+        if (!m || !m.means) return;
+        means = m.means.map((x) => x.slice());
+        if (m.W) W = m.W.slice();
+        mirrored = !!m.mirrored;
+        taught = true;
+      },
+      colours() {
+        return { means, W, mirrored };
+      },
+      reset() {
+        last = null;
+        run = { key: "", n: 0 };
+        forState = null;
+      },
+      /**
+       * One frame. f: the cube on screen. route: positions ahead (route[0] is now), routeNames: the turns between them.
+       * trail: earlier positions [{ f, names }]. Returns null when no side is clear, else
+       * { kind, names, to, act, sure, hidden, view: { face, turn, seen } }:
+       * act is true once kind has held for long enough to follow it; hidden means the next step would not show from here.
+       */
+      frame(faces, f, route = [], routeNames = [], trail = [], t = 0) {
+        const good = faces.filter((x) => x.found >= S - (N === 2 ? 0 : N === 3 ? 2 : 3) && x.err < 0.06 && x.bent < 0.33);
+        if (!good.length) return null;
+        const rk = route.length + ":" + routeNames.slice(0, 3).join() + trail.length;
+        if (f !== forState || rk !== forRoute) {
+          options = listOptions(f, route, routeNames, trail);
+          if (f !== forState) run = { key: "", n: 0 };
+          forState = f;
+          forRoute = rk;
+        }
+        good.sort((a, b) => b.found - a.found || b.cell - a.cell);
+        const main2 = good[0], cm = costs(main2), others = good.slice(1).map((x) => ({ c: costs(x), d: sideOf(main2, x), x }));
+        const cells = cm.w + others.reduce((a, o) => a + o.c.w, 0);
+        const total = (cc, g, s, r) => {
+          const q = T2[r], base = s * S;
+          let v = 0;
+          for (let k = 0; k < S; k++) v += cc[k * 6 + g[base + q[k]]];
+          return v;
+        };
+        const m = route.length > 1 ? P4.MOVES[routeNames[0]] : null, H = (N - 1) / 2;
+        const spin = m && last && t - last.t < 5e3 && !m.isRotation && m.layers.some((l) => NORMALS5[last.face][m.axis] * H === l) ? last.face : -1;
+        for (const o of options) {
+          o.e = 1e9;
+          const roll = spin >= 0 && o.kind === "same" ? 16 : 3;
+          for (let s = 0; s < 6; s++) for (let r = 0; r < 4; r++) {
+            let v = last ? s === last.face ? r === last.turn ? 0 : roll : NEXT_TO[s][r].includes(last.face) ? 1.5 : 3 : 0;
+            v += total(cm.cc, o.f, s, r);
+            if (v >= o.e) continue;
+            for (const x of others) {
+              const ns = NEXT_TO[s][r][x.d];
+              let b = 1e9;
+              for (let q = 0; q < 4; q++) b = Math.min(b, total(x.c.cc, o.f, ns, q));
+              v += b;
+            }
+            if (v < o.e) {
+              o.e = v;
+              o.face = s;
+              o.turn = r;
+            }
+          }
+        }
+        let win = options[0];
+        for (const o of options) if (o.e + o.prior < win.e + win.prior) win = o;
+        const fit = win.e / cells, tw = T2[win.turn], shown = Array.from({ length: S }, (_, k) => win.f[win.face * S + tw[k]]);
+        const seenCells = shown.map((c, k) => {
+          let b = 0;
+          for (let i = 1; i < 6; i++) if (cm.cc[k * 6 + i] < cm.cc[k * 6 + b]) b = i;
+          return b;
+        });
+        const out = { kind: win.kind, names: win.names, to: win.to, act: false, sure: false, hidden: false, fit, face: main2, view: { face: win.face, turn: win.turn, seen: seenCells } };
+        let rival = 1e9;
+        for (const o of options) {
+          if (o === win) continue;
+          const simpler = o.kind === "same" || o.kind === "path" && (win.kind !== "path" || o.to < win.to) || win.kind === "back" && o.kind === "back";
+          const equal2 = win.kind === "two" || win.kind === "move" && o.kind !== "two";
+          if (simpler || equal2) rival = Math.min(rival, o.e);
+        }
+        out.margin = rival - win.e;
+        if (fit > 4.5) {
+          out.kind = "none";
+          out.n = ++misses;
+          return out;
+        }
+        misses = 0;
+        const next = route.length > 1 ? options.find((o) => o.kind === "path" && o.to === 1) : null;
+        out.hidden = win.kind === "same" && !!next && Math.abs(next.e - win.e) < 6;
+        out.sure = win.kind === "same" || out.margin > (win.kind === "two" ? 14 : 8);
+        if (!out.sure) {
+          if (win.kind !== "same") out.kind = "unclear";
+          return out;
+        }
+        const onward = win.kind === "path" && run.kind === "path" && win.to >= run.to;
+        if (run.key === win.key || onward) {
+          run.n++;
+          run.key = win.key;
+          run.to = win.to;
+        } else run = { key: win.key, kind: win.kind, to: win.to, n: 1 };
+        out.n = run.n;
+        out.act = run.n >= FRAMES[win.kind] - (fit < 3 && out.margin > 30 && win.kind !== "same" ? 1 : 0);
+        if (out.act || win.kind === "same") {
+          last = { face: win.face, turn: win.turn, t };
+          if (fit < 2.5) cm.labs.forEach((l, k) => {
+            const c = shown[k], m2 = means[c];
+            if (maha(l, m2, W) < 12) for (let i = 0; i < 3; i++) m2[i] += (l[i] - m2[i]) * 0.04;
+          });
+        }
+        return out;
       }
     };
     return api;
@@ -8368,12 +9471,12 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       const W = 280, H = 52, pad = 6;
       const min = Math.min(...recent.map((s) => s.ms)), max = Math.max(...recent.map((s) => s.ms));
       const span = Math.max(100, max - min);
-      const mean = recent.reduce((a, s) => a + s.ms, 0) / recent.length;
+      const mean2 = recent.reduce((a, s) => a + s.ms, 0) / recent.length;
       const xAt = (i) => pad + i / (recent.length - 1) * (W - pad * 2);
       const yAt = (ms) => H - pad - (ms - min) / span * (H - pad * 2);
       const pts2 = recent.map((s, i) => `${xAt(i).toFixed(1)},${yAt(s.ms).toFixed(1)}`).join(" ");
       const area = `${pad},${H - pad} ${pts2} ${(W - pad).toFixed(1)},${H - pad}`;
-      const meanY = yAt(mean).toFixed(1);
+      const meanY = yAt(mean2).toFixed(1);
       const dots = recent.map((s, i) => {
         const isPb = s.ms === best;
         return `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(s.ms).toFixed(1)}" r="${isPb ? 3.8 : 2.5}" fill="${isPb ? "var(--good)" : "var(--accent)"}"><title>${fmtShortTime(s.ms)} · ${s.turns} turns (${(s.tps || 0).toFixed(1)} TPS)</title></circle>`;
@@ -10259,28 +11362,34 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
     new MutationObserver(syncThemeUI).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     if (window.matchMedia) matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeUI);
   }
-  var cam = (() => {
-    const STILL = 8;
-    const SEEN_RUN = 4;
-    let camera = null, raf = 0, lastT = 0, sig = "";
+  var cam = /* @__PURE__ */ (() => {
+    let camera = null, raf = 0, nextAt = 0, sig = "";
     const st = {
       mode: "off",
+      // off | starting | error | scan | follow | setup | learn
       error: "",
       note: "",
       scan: null,
-      means: store.get("camColours", null),
-      seen: null,
-      seenKey: "",
-      seenRun: 0,
-      actedKey: "",
+      // { scanner, t0, sides: colours read so far, flash, unsure, seenAt }
+      follower: null,
+      faces: [],
+      facesAt: 0,
+      view: null,
       status: "look",
-      say: "",
+      extra: null,
+      good: 0,
+      missed: 0,
+      matchedAt: 0,
       synced: false,
-      lostAt: 0,
       trail: [],
-      applying: false
+      // positions the screen left by itself (a click, a drag), newest first
+      applying: false,
+      auto: false,
+      // keep a route ready: find a new one when a turn leaves it
+      shots: [],
+      // the last few pictures, kept only in memory, for the Save pictures button
+      timing: 0
     };
-    const allowFor = (N) => N >= 4 ? 2 : N === 3 ? 1 : 0;
     const modeForTab = () => tab === "setup" ? "setup" : tab === "learn" || tab === "guide" ? "learn" : "follow";
     const errText = (e) => {
       const inFrame = (() => {
@@ -10291,11 +11400,18 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
         }
       })();
       if (e && (e.name === "NotAllowedError" || e.name === "SecurityError" || e.name === "NotSupported" || e.name === "InsecureContext")) {
-        return inFrame ? "The camera can’t be used while Cube Studio is shown inside another page, such as Claude’s viewer. Open the downloaded copy in Chrome or Edge to use it." : "Camera access was blocked. Allow the camera for this page in your browser’s site settings, then turn the switch on again.";
+        return inFrame ? "The camera can’t be used while Cube Studio is shown inside another page, such as Claude’s viewer. Open the online version or the downloaded copy in Chrome or Edge to use it." : e.name === "NotSupported" || e.name === "InsecureContext" ? "This browser gives this page no camera. Open the online version in Chrome or Edge to use it." : "Camera access was blocked. Allow the camera for this page in your browser’s site settings, then turn the switch on again.";
       }
       if (e && e.name === "NotFoundError") return "No camera was found. Plug one in, then turn the switch on again.";
       if (e && (e.name === "NotReadableError" || e.name === "AbortError")) return "The camera is busy in another app. Close that app, then turn the switch on again.";
       return "The camera could not start (" + (e && e.name || "unknown error") + ").";
+    };
+    const follower = () => {
+      if (!st.follower || st.follower.N !== main.P.N) {
+        st.follower = Object.assign(createFollower(main.P), { N: main.P.N });
+        st.follower.teach(st.learned);
+      }
+      return st.follower;
     };
     async function turnOn(then) {
       if (camera && camera.on) {
@@ -10322,6 +11438,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       }
       $("camSwitch").checked = true;
       st.mode = modeForTab();
+      st.good = st.missed = 0;
+      st.status = "look";
       if (then) then();
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(loop);
@@ -10336,178 +11454,197 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       st.scan = null;
       st.note = "";
       st.error = "";
+      st.faces = [];
+      st.view = null;
+      st.shots = [];
+      st.auto = false;
       $("camSwitch").checked = false;
       refreshHint();
       render(true);
     }
     function loop(t) {
       raf = requestAnimationFrame(loop);
-      if (t - lastT < 75) return;
-      lastT = t;
+      if (t < nextAt) return;
+      const t0 = performance.now();
       tick();
+      const took = performance.now() - t0;
+      st.timing = st.timing * 0.9 + took * 0.1;
+      nextAt = t + Math.max(33, took * 1.6);
     }
     function tick() {
       if (!camera || !camera.ready) return;
-      const { w, h } = camera.size;
-      const feed = $("camFeed"), ov = $("camOverlay");
+      const { w, h } = camera.size, ov = $("camOverlay");
       if (ov.width !== w || ov.height !== h) {
         ov.width = w;
         ov.height = h;
-        feed.style.setProperty("--ar", `${w} / ${h}`);
+        $("camFeed").style.setProperty("--ar", `${w} / ${h}`);
       }
-      if (st.mode === "scan" && st.scan) tickScan();
-      else if (st.mode === "follow") tickFollow();
-      else draw(null);
+      const scanning = st.mode === "scan" && st.scan;
+      if (scanning || st.mode === "follow") {
+        const fr = camera.grab(), now2 = performance.now();
+        if (!fr) return;
+        const faces = detectFaces(fr.data, fr.w, fr.h, scanning ? st.scan.N : main.P.N);
+        st.scale = fr.scale;
+        if (faces.length) {
+          st.faces = faces;
+          st.facesAt = now2;
+        } else if (now2 - st.facesAt > 180) st.faces = [];
+        if (!st.shots.length || now2 - st.shots[st.shots.length - 1].t > 260) {
+          st.shots.push({ t: now2, c: camera.snapshot() });
+          if (st.shots.length > 24) st.shots.shift();
+        }
+        if (scanning) tickScan(faces, now2);
+        else tickFollow(faces, now2);
+      } else st.faces = [];
+      draw();
       render();
     }
     function startScan() {
       const go = () => {
-        st.scan = { N: main.P.N, step: 0, caps: [], prev: null, still: 0, armed: false, hist: [], live: null, flash: 0 };
+        const N = main.P.N;
+        st.scan = { N, scanner: createScanner(N), t0: performance.now(), flash: 0, unsure: false, again: false };
         st.mode = "scan";
         st.note = "";
+        st.view = null;
+        st.faces = [];
         refreshHint();
         render(true);
       };
       if (camera && camera.on) go();
       else turnOn(go);
     }
-    function tickScan() {
-      const sc = st.scan, N = sc.N, sample = camera.sample(N);
-      if (!sample) return;
-      const labs = sample.rgbs.map(rgbToLab);
-      const moved = sc.prev ? Math.max(...labs.map((l, i) => dist(l, sc.prev[i]))) : 99;
-      sc.prev = labs;
-      const flat = sample.rough.filter((r) => r < 70).length >= N * N - 1;
-      if (moved < 9 && flat) sc.still++;
-      else {
-        sc.still = 0;
-        if (moved > 16) sc.armed = true;
+    function tickScan(faces, now2) {
+      const sc = st.scan, e = sc.scanner.frame(faces, now2);
+      const v = sc.scanner.view;
+      sc.again = !!v && now2 - v.t < 200;
+      if (e === "new" || e === "done" || e === "unsure" && sc.count !== sc.scanner.sides.length) {
+        sc.flash = now2;
+        audio.click();
       }
-      sc.hist.push(sample.rgbs);
-      if (sc.hist.length > 4) sc.hist.shift();
-      sc.live = readCells(labs, st.means || PROTOS);
-      if (sc.armed && sc.still >= STILL && isNewFace(labs)) capture();
-      draw(sc.live);
-    }
-    function isNewFace(labs) {
-      const sc = st.scan, S = sc.N * sc.N;
-      if (!sc.caps.length) return true;
-      const lastLabs = sc.caps[sc.caps.length - 1].labs;
-      const differ = labs.filter((l, i) => dist(l, lastLabs[i]) > 20).length;
-      if (differ < Math.ceil(S * 0.34)) return false;
-      if (sc.N === 3) return sc.caps.every((c) => dist(c.labs[4], labs[4]) > 16);
-      return true;
+      sc.count = sc.scanner.sides.length;
+      if (e === "unsure") sc.unsure = true;
+      if (e === "done") finishScan(sc.scanner.result);
     }
     function capture() {
       const sc = st.scan;
-      if (!sc || sc.step >= 6 || !sc.hist.length) return;
-      const k = sc.hist.length, rgbs = sc.hist[0].map((_, i) => [0, 1, 2].map((ch) => Math.round(sc.hist.reduce((a, h) => a + h[i][ch], 0) / k)));
-      const step = SCAN_STEPS[sc.step], labs = rgbs.map(rgbToLab);
-      sc.caps.push({ rgbs, labs, grid: faceGrid(main.P, step.face, step.up), cells: readCells(labs, st.means || PROTOS) });
-      sc.step++;
-      sc.armed = false;
-      sc.still = 0;
-      sc.flash = performance.now();
-      audio.click();
-      if (sc.step === 6) finishScan();
+      if (!sc) return;
+      const e = sc.scanner.take();
+      if (e) {
+        sc.flash = performance.now();
+        audio.click();
+      }
+      if (e === "unsure") sc.unsure = true;
+      if (e === "done") finishScan(sc.scanner.result);
       else render(true);
     }
     function back() {
       const sc = st.scan;
-      if (!sc || !sc.caps.length) return;
-      sc.caps.pop();
-      sc.step--;
-      sc.armed = false;
-      sc.still = 0;
-      render(true);
-    }
-    function finishScan() {
-      const sc = st.scan, Pz = main.P, rgbs = new Array(Pz.SIZE);
-      for (const c of sc.caps) c.grid.forEach((fi2, k) => {
-        rgbs[fi2] = c.rgbs[k];
-      });
-      const res = classifyCube(rgbs, sc.N, (g) => Pz.validate(g, COLOR_NAMES3).ok);
-      st.means = res.means;
-      store.set("camColours", res.means);
-      st.scan = null;
-      st.note = res.valid ? "Scanned. Check the colours against your cube and fix any by painting, then press Solve this position." : "Scanned, but some colours don’t add up. The list below says what. Fix them by painting, or scan again in brighter, even light.";
-      if (tab !== "setup") setTab("setup");
-      st.mode = "setup";
-      setDraft(res.f, true);
+      if (!sc || !sc.scanner.sides.length) return;
+      sc.scanner.undo();
+      sc.unsure = false;
       render(true);
     }
     function cancelScan() {
       st.scan = null;
       st.mode = modeForTab();
+      st.status = "look";
       refreshHint();
       render(true);
     }
-    function tickFollow() {
-      const Pz = main.P, N = Pz.N, sample = camera.sample(N);
-      if (!sample) return;
-      const cells = readCells(sample.rgbs.map(rgbToLab), st.means || PROTOS);
-      const seen = cells.map((c) => c.sure >= 0.3 ? c.c : -1), key = seen.join(",");
-      st.seen = seen;
-      if (key === st.seenKey) st.seenRun++;
+    function finishScan(res) {
+      const sc = st.scan, P4 = main.P, secs = (performance.now() - sc.t0) / 1e3;
+      const f = asHeld(P4, res, sc.scanner.view);
+      st.learned = { means: res.means, W: res.W, mirrored: res.mirrored };
+      store.set("camColours2", st.learned);
+      st.scan = null;
+      st.follower = null;
+      st.trail = [];
+      st.lastScan = { secs, cost: res.cost, margin: res.margin };
+      setCube(main, f, null, "set");
+      st.mode = "follow";
+      st.status = "look";
+      st.synced = true;
+      st.good = st.missed = 0;
+      st.auto = true;
+      if (tab !== "solve") setTab("solve");
+      st.mode = "follow";
+      display();
+      refreshHint();
+      if (P4.isSolved(main.f)) toast(`Scanned in ${secs.toFixed(1)} s. This cube is already solved.`);
       else {
-        st.seenKey = key;
-        st.seenRun = 1;
+        toast(`Scanned in ${secs.toFixed(1)} s`);
+        runSolve();
       }
-      draw(cells.map((c, i) => ({ c: seen[i], sure: c.sure })));
-      const unsure = seen.filter((x) => x < 0).length, allow = allowFor(N);
-      if (st.seenRun < SEEN_RUN || unsure > allow) {
-        if (st.seenRun >= SEEN_RUN * 4 && unsure > allow) setStatus("look");
-        return;
-      }
-      if (view.busy || key === st.actedKey) return;
-      if (tab === "solve" && solveUI.status === "working") return;
-      st.actedKey = key;
-      const now2 = frontColours(Pz, main.f);
-      if (st.trail.length && !sameish(seen, now2, allow)) {
-        const t = st.trail.find((x) => sameish(seen, frontColours(Pz, x.f), allow));
-        if (t) {
-          setStatus("behind", t.names);
-          return;
-        }
-      }
-      const p = tab === "solve" && solveP && !solveP.stuck && solveP.c === main ? solveP : null;
-      const e = explain(Pz, main.f, seen, p ? p.states.slice(p.index) : null, allow);
-      if (e.kind === "same") {
-        st.trail = [];
-        st.synced = true;
-        setStatus("good");
-        return;
-      }
-      if (e.kind === "path") {
-        apply2(p.moves.slice(p.index, p.index + e.to));
-        setStatus("good");
-        return;
-      }
-      if (e.kind === "move") {
-        apply2([e.name]);
-        setStatus("good");
-        return;
-      }
-      if (e.kind === "unclear") {
-        setStatus("unclear");
-        return;
-      }
-      if (e.kind === "turned") {
-        setStatus("turned");
-        return;
-      }
-      st.lostAt = performance.now();
-      setStatus(st.synced ? "lost" : "unsynced");
+      render(true);
     }
-    const sameish = (seen, want, allow) => {
-      let u = 0;
-      for (let i = 0; i < want.length; i++) {
-        if (seen[i] < 0) {
-          if (++u > allow) return false;
-        } else if (seen[i] !== want[i]) return false;
+    function asHeld(P4, res, v) {
+      if (!v || !res.views[v.side]) return res.f;
+      const N = P4.N, S = P4.S, T2 = turned(N), at = res.views[v.side], flip = (k) => res.mirrored ? k - k % N + N - 1 - k % N : k;
+      const place = (k) => at.face * S + T2[at.turn][flip(T2[v.turn][flip(k)])];
+      for (const R of P4.ROTATIONS) if (R.dest[place(0)] === 5 * S && R.dest[place(1)] === 5 * S + 1) return P4.applyAll(res.f, R.moves);
+      return res.f;
+    }
+    function useAnyway() {
+      const sc = st.scan, r = sc && (sc.scanner.last || sc.scanner.read());
+      if (!r) return;
+      st.learned = { means: r.means, W: r.W, mirrored: r.mirrored };
+      st.scan = null;
+      st.follower = null;
+      if (tab !== "setup") setTab("setup");
+      st.mode = "setup";
+      st.auto = true;
+      st.note = "This is my best reading. Check it against your cube, fix any sticker by painting, then press Solve this position.";
+      setDraft(r.f, true);
+      render(true);
+    }
+    function tickFollow(faces, now2) {
+      if (view.busy) return;
+      if (st.auto && tab === "solve" && !solveP && solveUI.status === "idle" && !main.P.isSolved(main.f)) runSolve();
+      const p = tab === "solve" && solveP && !solveP.stuck && solveP.c === main ? solveP : null;
+      if (st.auto && p && !p.playing && p.index < p.length && main.P.MOVES[p.moves[p.index]].isRotation && st.good > 2) {
+        apply2([p.moves[p.index]]);
+        follower().reset();
+        return;
       }
-      return true;
-    };
+      const o = follower().frame(faces, main.f, p ? p.states.slice(p.index) : [], p ? p.moves.slice(p.index) : [], st.trail, now2);
+      if (!o) {
+        if (st.missed && now2 - st.facesAt > 1500) st.missed = 0;
+        if (now2 - st.facesAt > 1200 && st.status !== "lost") setStatus("look");
+        st.view = null;
+        return;
+      }
+      st.view = o;
+      if (o.kind === "none") {
+        st.missed++;
+        if (st.missed > 45 && now2 - st.matchedAt > 3500) setStatus(st.synced ? "lost" : "unsynced");
+        return;
+      }
+      st.missed = 0;
+      st.matchedAt = now2;
+      if (o.kind === "same") {
+        st.good++;
+        st.trail = [];
+        if (st.good > 3) st.synced = true;
+        setStatus(o.hidden ? "hidden" : "good");
+        return;
+      }
+      if (o.kind === "unclear" || !o.act) return;
+      if (o.kind === "back") {
+        setStatus("behind", o.names);
+        return;
+      }
+      if (o.kind === "path") {
+        apply2(p.moves.slice(p.index, p.index + o.to));
+        setStatus("good");
+        return;
+      }
+      apply2(o.names);
+      setStatus("good");
+      if (st.auto && tab === "solve" && solveP && solveP.offPath && !main.P.isSolved(main.f)) {
+        toast(`You turned ${o.names.join(" ")}. Here is a new route from there.`);
+        runSolve();
+      }
+    }
     function apply2(names) {
       st.applying = true;
       try {
@@ -10520,244 +11657,248 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
     }
     function setStatus(kind, extra) {
       st.status = kind;
-      st.statusExtra = extra || null;
-      render();
+      st.extra = extra || null;
     }
-    function draw(cells) {
-      const ov = $("camOverlay"), g = ov.getContext("2d"), gd = camera.guide();
+    function madeIt() {
+      const p = solveP;
+      if (p && p.c === main && !p.stuck && p.index < p.length) {
+        apply2([p.moves[p.index]]);
+        setStatus("good");
+        render(true);
+      }
+    }
+    function placer(face, turn, N, mirrored) {
+      const m = (N - 1) / 2;
+      return (x, y) => {
+        let row = m - y, col = x + m;
+        for (let i = 0; i < turn; i++) [row, col] = [N - 1 - col, row];
+        if (mirrored) col = N - 1 - col;
+        const [px, py] = project(face.H, col, row);
+        return [px * st.scale, py * st.scale];
+      };
+    }
+    function draw() {
+      const ov = $("camOverlay"), g = ov.getContext("2d"), now2 = performance.now();
       g.clearRect(0, 0, ov.width, ov.height);
-      if (!gd.side) return;
-      const N = st.mode === "scan" && st.scan ? st.scan.N : main.P.N, cell = gd.side / N, lw = Math.max(2, gd.side / 140);
-      g.fillStyle = "rgba(4, 6, 10, 0.5)";
-      g.beginPath();
-      g.rect(0, 0, ov.width, ov.height);
-      g.roundRect(gd.x, gd.y, gd.side, gd.side, cell * 0.18);
-      g.fill("evenodd");
-      const flash = st.scan && performance.now() - st.scan.flash < 350;
-      g.lineWidth = lw * (flash ? 2.5 : 1.4);
-      g.strokeStyle = flash ? "#46d08f" : "rgba(255,255,255,0.95)";
-      g.beginPath();
-      g.roundRect(gd.x, gd.y, gd.side, gd.side, cell * 0.18);
-      g.stroke();
-      g.lineWidth = lw * 0.6;
-      g.strokeStyle = "rgba(255,255,255,0.35)";
-      g.beginPath();
-      for (let k = 1; k < N; k++) {
-        g.moveTo(gd.x + k * cell, gd.y);
-        g.lineTo(gd.x + k * cell, gd.y + gd.side);
-        g.moveTo(gd.x, gd.y + k * cell);
-        g.lineTo(gd.x + gd.side, gd.y + k * cell);
-      }
-      g.stroke();
-      if (cells) cells.forEach((c, i) => {
-        const cx = gd.x + (i % N + 0.5) * cell, cy = gd.y + (Math.floor(i / N) + 0.5) * cell, r = cell * 0.13;
-        g.beginPath();
-        g.arc(cx, cy, r, 0, Math.PI * 2);
-        if (c.c >= 0 && c.sure >= 0.3) {
-          g.lineWidth = lw * 2.6;
-          g.strokeStyle = "rgba(8, 10, 14, 0.75)";
-          g.stroke();
-          g.lineWidth = lw * 1.1;
-          g.strokeStyle = "#fff";
-          g.stroke();
-          g.fillStyle = STICKER_HEX[c.c];
-          g.fill();
-        } else {
-          g.lineWidth = lw;
-          g.strokeStyle = "rgba(255,255,255,0.7)";
-          g.setLineDash([lw * 2, lw * 2]);
-          g.stroke();
-          g.setLineDash([]);
-        }
-      });
-      if (st.mode === "scan" && st.scan && st.scan.armed && st.scan.still > 1) {
-        const f = Math.min(1, st.scan.still / STILL);
-        g.lineWidth = lw * 2.2;
-        g.strokeStyle = "#46d08f";
-        g.beginPath();
-        g.arc(gd.x + gd.side - cell * 0.02, gd.y + cell * 0.02, cell * 0.16, -Math.PI / 2, -Math.PI / 2 + f * Math.PI * 2);
+      const lw = Math.max(2, ov.height / 240), sc = st.mode === "scan" ? st.scan : null;
+      const flash = sc && now2 - sc.flash < 400;
+      const main0 = st.view && st.view.face;
+      for (const f of st.faces) {
+        const pts2 = f.corners.map(([x, y]) => [x * st.scale, y * st.scale]);
+        const known = sc ? sc.scanner.tracks.some((t) => t.face === f && t.side >= 0) : st.status === "good" || st.status === "hidden";
+        g.lineJoin = "round";
+        const path = () => {
+          g.beginPath();
+          pts2.forEach((p, i) => i ? g.lineTo(...p) : g.moveTo(...p));
+          g.closePath();
+        };
+        path();
+        g.lineWidth = lw * (flash ? 5 : 3.2);
+        g.strokeStyle = "rgba(6, 10, 18, 0.55)";
         g.stroke();
+        path();
+        g.lineWidth = lw * (flash ? 3.4 : 1.8);
+        g.strokeStyle = known ? "#3ddc8b" : "#ffffff";
+        g.stroke();
+        if (flash) {
+          path();
+          g.fillStyle = "rgba(61, 220, 139, 0.22)";
+          g.fill();
+        }
+        if (sc) for (const c of f.cells) {
+          g.beginPath();
+          g.arc(c.x * st.scale, c.y * st.scale, Math.max(3, f.cell * st.scale * 0.1), 0, 7);
+          g.fillStyle = c.ok ? "#fff" : "rgba(255,255,255,0.25)";
+          g.fill();
+          g.lineWidth = lw * 0.7;
+          g.strokeStyle = "rgba(6,10,18,.6)";
+          g.stroke();
+        }
       }
-      if (st.mode === "follow" && settings.arrows) {
+      if (st.mode === "follow" && settings.arrows && main0 && st.faces.includes(main0) && st.view.kind !== "none") {
         const p = activePlayer();
         if (p && p.c === main && !p.offPath && p.index < p.length) {
-          const mv = p.half && p.halfInfo ? p.halfInfo.move : main.P.MOVES[p.moves[p.index]];
-          const bg = p.half && p.halfInfo ? p.halfInfo.badge : null;
-          drawArrows(g, gd, N, mv, bg);
+          const half = p.half && p.halfInfo, mv = half ? p.halfInfo.move : main.P.MOVES[p.moves[p.index]];
+          drawArrows(g, placer(main0, st.view.view.turn, main.P.N, follower().mirrored), st.view.view.face, main.P.N, mv, half ? p.halfInfo.badge : null);
         }
       }
     }
-    function drawArrows(g, gd, N, move, badgeText = null) {
-      const cell = gd.side / N, cx = gd.x + gd.side / 2, cy = gd.y + gd.side / 2;
-      const X = (x) => cx + x * cell, Y = (y) => cy - y * cell;
-      let badged = false;
+    function drawArrows(g, at, face, N, move, badgeText) {
+      const poly = (pts2, colour) => {
+        g.beginPath();
+        pts2.forEach((q, i) => i ? g.lineTo(...at(...q)) : g.moveTo(...at(...q)));
+        g.closePath();
+        g.fillStyle = colour;
+        g.fill();
+      };
       for (const it of arrowsFor(main.P, move)) {
-        if (it.face !== 2) continue;
-        const fillCol = move.isRotation ? "#9333ea" : "#2860ff";
-        const rimCol = move.isRotation ? "rgba(247,232,255,0.95)" : "rgba(220,250,255,0.95)";
-        for (const [colour, wide] of [["rgba(7,11,22,0.72)", 2.05], [rimCol, 1.55], [fillCol, 1]]) {
-          g.strokeStyle = g.fillStyle = colour;
-          g.lineCap = "round";
-          g.lineJoin = "round";
-          const w = cell * 0.16 * wide, hw = cell * 0.27 * (wide > 1 ? 1.22 : 1), hl = cell * 0.36 * (wide > 1 ? 1.12 : 1);
-          g.lineWidth = w;
-          let tip, dir;
-          if (it.kind === "line") {
-            const half = N / 2 - 0.3, d = [it.dir[0], -it.dir[1]];
-            const a = [X(it.at[0] - it.dir[0] * half), Y(it.at[1] - it.dir[1] * half)];
-            tip = [X(it.at[0] + it.dir[0] * half), Y(it.at[1] + it.dir[1] * half)];
-            dir = d;
-            g.beginPath();
-            g.moveTo(...a);
-            g.lineTo(tip[0] - d[0] * hl * 0.9, tip[1] - d[1] * hl * 0.9);
-            g.stroke();
-          } else {
-            const r = Math.max(0.62, N * 0.3) * cell, a0 = 0.42 * Math.PI, a1 = a0 + 1.42 * Math.PI;
-            const sgn = it.ccw ? -1 : 1, ang = (a) => sgn * a;
-            g.beginPath();
-            g.arc(cx, cy, r, ang(a0), ang(a1 - 0.12), !it.ccw ? false : true);
-            g.stroke();
-            const e = ang(a1);
-            tip = [cx + r * Math.cos(e), cy + r * Math.sin(e)];
-            dir = it.ccw ? [Math.sin(e), -Math.cos(e)] : [-Math.sin(e), Math.cos(e)];
-            tip = [tip[0] + dir[0] * hl * 0.55, tip[1] + dir[1] * hl * 0.55];
+        if (it.face !== face) continue;
+        let line = [];
+        if (it.kind === "line") {
+          const half = N / 2 - 0.28;
+          for (let i = 0; i <= 8; i++) {
+            const t = -half + 2 * half * i / 8;
+            line.push([it.at[0] + it.dir[0] * t, it.at[1] + it.dir[1] * t]);
           }
-          const n = [-dir[1], dir[0]], b = [tip[0] - dir[0] * hl, tip[1] - dir[1] * hl];
-          g.beginPath();
-          g.moveTo(...tip);
-          g.lineTo(b[0] + n[0] * hw, b[1] + n[1] * hw);
-          g.lineTo(b[0] - n[0] * hw, b[1] - n[1] * hw);
-          g.closePath();
-          g.fill();
+        } else {
+          const r = Math.max(0.62, N * 0.3), sgn = it.ccw ? 1 : -1;
+          for (let i = 0; i <= 28; i++) {
+            const a = -0.42 * Math.PI + i / 28 * 1.42 * Math.PI;
+            line.push([r * Math.cos(sgn * a), r * Math.sin(sgn * a)]);
+          }
         }
-        const bLabel = badgeText != null ? String(badgeText) : it.double ? "2" : null;
-        if (bLabel && !badged) {
-          badged = true;
-          const isOne = bLabel === "1";
-          let at;
-          if (it.kind === "arc") at = [cx, cy];
-          else {
-            let px = -it.dir[1], py = it.dir[0];
-            if (it.at[0] * px + it.at[1] * py > 0) {
-              px = -px;
-              py = -py;
-            }
-            at = [X(it.at[0] + px * 0.44), Y(it.at[1] + py * 0.44)];
+        const n = line.length, fill = move.isRotation ? "#9333ea" : "#2860ff";
+        for (const [colour, grow2] of [["rgba(7,11,22,0.72)", 0.11], ["rgba(225,248,255,0.96)", 0.06], [fill, 0]]) {
+          const w = 0.09 + grow2, hw = 0.25 + grow2 * 1.5, hl = 0.42 + grow2, L = [], R = [];
+          const tip = line[n - 1], q = line[n - 3], d0 = Math.hypot(tip[0] - q[0], tip[1] - q[1]), dir = [(tip[0] - q[0]) / d0, (tip[1] - q[1]) / d0], nrm = [-dir[1], dir[0]];
+          const neck = [tip[0] - dir[0] * (0.42 - 0.06), tip[1] - dir[1] * (0.42 - 0.06)];
+          for (let i = 0; i < n; i++) {
+            const c = line[i];
+            if ((c[0] - neck[0]) * dir[0] + (c[1] - neck[1]) * dir[1] > 0 && Math.hypot(c[0] - tip[0], c[1] - tip[1]) < 0.5) break;
+            const a = line[Math.max(0, i - 1)], b = line[Math.min(n - 1, i + 1)], l = Math.hypot(b[0] - a[0], b[1] - a[1]), k = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
+            L.push([c[0] + k[0] * w, c[1] + k[1] * w]);
+            R.push([c[0] - k[0] * w, c[1] - k[1] * w]);
           }
+          L.push([neck[0] + nrm[0] * w, neck[1] + nrm[1] * w]);
+          R.push([neck[0] - nrm[0] * w, neck[1] - nrm[1] * w]);
+          poly([...L, ...R.reverse()], colour);
+          const t2 = [tip[0] + dir[0] * grow2 * 1.6, tip[1] + dir[1] * grow2 * 1.6], base = [tip[0] - dir[0] * hl, tip[1] - dir[1] * hl];
+          poly([t2, [base[0] + nrm[0] * hw, base[1] + nrm[1] * hw], [base[0] - nrm[0] * hw, base[1] - nrm[1] * hw]], colour);
+        }
+        const label = badgeText != null ? String(badgeText) : it.double ? "2" : null;
+        if (label) {
+          const mid = it.kind === "arc" ? [0, 0] : it.at, [x, y] = at(...mid), [x1, y1] = at(mid[0] + 0.3, mid[1]), r = Math.max(9, Math.hypot(x1 - x, y1 - y));
           g.save();
-          g.translate(at[0], at[1]);
+          g.translate(x, y);
           g.scale(-1, 1);
-          g.fillStyle = isOne ? "#061812" : "#090e1c";
           g.beginPath();
-          g.arc(0, 0, cell * 0.23, 0, Math.PI * 2);
+          g.arc(0, 0, r, 0, 7);
+          g.fillStyle = label === "1" ? "#0fb978" : "#2458ff";
           g.fill();
-          g.strokeStyle = isOne ? "#e0fff3" : "#d8fbff";
-          g.lineWidth = Math.max(2, cell * 0.03);
+          g.lineWidth = r * 0.14;
+          g.strokeStyle = "#fff";
           g.stroke();
-          g.fillStyle = isOne ? "#0fb978" : "#2458ff";
-          g.beginPath();
-          g.arc(0, 0, cell * 0.19, 0, Math.PI * 2);
-          g.fill();
           g.fillStyle = "#fff";
-          g.font = `800 ${Math.round(cell * 0.26)}px system-ui, sans-serif`;
+          g.font = `800 ${Math.round(r * 1.25)}px system-ui, sans-serif`;
           g.textAlign = "center";
           g.textBaseline = "middle";
-          g.fillText(bLabel, 0, cell * 0.02);
+          g.fillText(label, 0, r * 0.08);
           g.restore();
+          if (it.kind === "line") badgeText = null;
         }
       }
     }
+    function savePictures() {
+      const s = st.shots;
+      if (!s.length) return;
+      const w = s[0].c.width, h = s[0].c.height, cols = 4, rows = Math.ceil(s.length / cols), c = document.createElement("canvas");
+      c.width = w * cols;
+      c.height = h * rows;
+      const g = c.getContext("2d");
+      s.forEach((x, i) => g.drawImage(x.c, i % cols * w, Math.floor(i / cols) * h));
+      c.toBlob((b) => {
+        const a = el("a", { href: URL.createObjectURL(b), download: "cube-camera-pictures.jpg" });
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5e3);
+        toast("Saved to your Downloads folder");
+      }, "image/jpeg", 0.94);
+    }
     const mini = (cols, N) => el("div", { class: "mini", style: `grid-template-columns: repeat(${N}, 1fr)` }, cols.map((c) => el("i", { class: c == null ? "" : c < 0 ? "kq" : "k" + c })));
+    const nameCells = (rgbs) => {
+      const m = st.learned ? st.learned.means : PROTOS;
+      return readCells(rgbs.map(rgbToLab), m).map((c) => c.c);
+    };
     function render(force) {
-      const box = $("cam");
-      const show = st.mode !== "off";
-      const scanning = st.mode === "scan" && st.scan;
-      const sc = st.scan, N = scanning ? sc.N : main.P.N, S = N * N;
-      let title = "Camera", say = "", more = "", dot2 = "", faces = [], actions = [];
-      const btn = (label, fn, cls2 = "sm") => el("button", { class: "btn " + cls2, type: "button", onclick: fn }, label);
+      const box = $("cam"), scanning = st.mode === "scan" && st.scan, sc = st.scan, N = scanning ? sc.N : main.P.N, S = N * N;
+      let title = "Camera", say = "", more = "", dot2 = "", faces = () => [], facesKey = "", actions = [];
       if (st.mode === "error") {
         title = "Camera off";
         say = st.error;
         dot2 = "bad";
-        actions = [btn("Close", () => {
+        actions = [["Close", () => {
           st.mode = "off";
           render(true);
-        })];
+        }]];
       } else if (st.mode === "starting") {
         title = "Starting the camera…";
         say = "Your browser may ask for permission first.";
-        actions = [btn("Cancel", turnOff, "sm quiet")];
+        actions = [["Cancel", turnOff, "sm quiet"]];
       } else if (scanning) {
-        const step = SCAN_STEPS[Math.min(sc.step, 5)];
-        title = `Scan · side ${Math.min(sc.step + 1, 6)} of 6`;
-        say = step.say;
-        more = (sc.step === 0 && !sc.armed ? "Fill the square with the side, stickers lined up with the grid. " : "") + step.more + " It is taken when you hold still.";
-        dot2 = sc.still > 2 ? "good" : "warn";
-        faces = SCAN_STEPS.map((_, k) => {
-          const cap = sc.caps[k], cells = cap ? cap.cells.map((c) => c.c) : k === sc.step && sc.live ? sc.live.map((c) => c.sure >= 0.3 ? c.c : -1) : new Array(S).fill(null);
-          return el("figure", { class: k === sc.step ? "now" : "" }, mini(cells, N), el("figcaption", {}, String(k + 1)));
-        });
-        actions = [btn("Take this side", capture, "sm primary"), btn("Back", back), btn("Cancel", cancelScan, "sm quiet")];
-        actions[1].disabled = !sc.caps.length;
+        const sides = sc.scanner.sides, n = sides.length, late = performance.now() - sc.t0 > 2e4;
+        title = n < 6 ? `Scan · ${n} of 6 sides` : "Checking…";
+        const seeing = st.faces.length > 0;
+        dot2 = seeing ? "good" : "warn";
+        if (n === 0) {
+          say = "Hold your cube up to the camera.";
+          more = "Any side first. No need to line it up or hold it still.";
+        } else if (n < 6) {
+          say = sc.again ? n < 4 ? "Got it. Turn the cube to the next side." : n === 4 ? "Got it. Now show the top." : "Got it. Now show the bottom." : seeing ? "Reading this side…" : n < 4 ? "Show the next side." : n === 4 ? "Show the top." : "Show the bottom.";
+          more = "Go round the four sides, then the top and the bottom. Any order works, and tilting it to show two sides at once is quicker.";
+        } else {
+          say = "Almost there. Show me the sides again, one after another.";
+          more = "One or two colours are still in doubt. Turn any glare away from the camera.";
+          dot2 = "warn";
+        }
+        if (late && n < 6 && !seeing) more = "I can’t make out a side yet. Bring the cube closer, keep your fingers off the stickers, and avoid a bright window behind you.";
+        facesKey = sides.map((s) => s.n).join() + n;
+        faces = () => Array.from({ length: 6 }, (_, k) => el("figure", { class: k === n ? "now" : k < n ? "done" : "" }, mini(sides[k] ? nameCells(mirrorShown(sides[k].rgbs, N)) : new Array(S).fill(null), N), el("figcaption", {}, String(k + 1))));
+        if (n === 6) actions.push(["Use it, I’ll check", useAnyway, "sm primary"]);
+        if (N === 2 && n < 6 && seeing) actions.push(["Take this side", capture]);
+        if (n) actions.push(["Undo last", back]);
+        if (late || n === 6) actions.push(["Save pictures", savePictures, "sm quiet"]);
+        actions.push(["Cancel", cancelScan, "sm quiet"]);
       } else if (st.mode === "setup") {
-        title = "Camera";
-        say = st.note || `Scan your ${N}×${N}: show the camera each side in turn and the colours fill in here.`;
+        say = st.note || `Scan your ${N}×${N}: show the camera its six sides and it fills in here.`;
         dot2 = st.note ? "good" : "";
-        actions = [btn("Scan my cube", startScan, "sm primary")];
+        actions = [["Scan my cube", startScan, "sm primary"]];
       } else if (st.mode === "learn") {
         say = "The camera follows your cube on the Play and Solve tabs.";
       } else if (st.mode === "follow") {
         title = "Following your cube";
         const p = tab === "solve" && solveP && solveP.c === main ? solveP : null;
-        const next = p && !p.stuck && p.index < p.length ? p.moves[p.index] : null;
-        const invisible = next && frontColours(main.P, main.f).join() === frontColours(main.P, p.states[p.index + 1]).join();
-        const k = st.status;
-        if (k === "good" || k === "look") {
-          dot2 = k === "good" ? "good" : "warn";
-          if (next) {
-            say = `Next <b>${next}</b> ${main.P.describe(next).toLowerCase()}.`;
-            more = invisible ? "The camera can’t see this turn from the front. Press → or Step forward once you’ve made it." : "Make it on your cube; the screen follows.";
-          } else if (p && p.half) {
-            const hi = p.halfInfo;
-            say = hi ? `Part way (${hi.badge === "1" ? "1 turn left" : "almost there"}): make <b>${hi.move.name}</b> to finish <b>${p.moves[p.index]}</b>.` : `Part way. Finish the turn: <b>${p.moves[p.index]}</b>.`;
-            more = "Or turn it back, and the screen goes back too.";
-          } else if (p && p.offPath) {
-            dot2 = "warn";
-            say = "That turn wasn’t on the route.";
-            more = "Undo it on your cube and the screen follows you back, or press Solve again to get a new route from here.";
-          } else if (p && p.index >= p.length) say = "Solved. Nice work.";
-          else say = k === "good" ? "In step with your cube. Turn it and the screen turns too." : "Hold the front of your cube in the square, top side up.";
-          if (k === "look" && !(p && p.stuck)) more = "Hold the front of your cube in the square, top side up, like the cube on screen.";
+        const next = p && !p.stuck && p.index < p.length ? p.moves[p.index] : null, k = st.status;
+        const word = next ? `Next <b>${next}</b> ${main.P.describe(next).toLowerCase()}.` : "";
+        actions = [["Scan again", startScan, "sm quiet"]];
+        if (k === "lost" || k === "unsynced") {
+          dot2 = "bad";
+          say = k === "lost" ? "Your cube and the screen differ." : "The screen doesn’t match your cube yet.";
+          more = k === "lost" ? "Hold it still for a moment with a whole side showing. If that doesn’t help, scan it again; it takes a few seconds." : "Scan it so the screen starts from the same position.";
+          actions = [["Scan my cube", startScan, "sm primary"], ["Save pictures", savePictures, "sm quiet"]];
         } else if (k === "behind") {
           dot2 = "warn";
-          const names = st.statusExtra;
-          say = names && names.length === 1 ? `Make the same turn on your cube: <b>${names[0]}</b>.` : "The screen is ahead of your cube. Make the same turns on your cube, or scan it again.";
-        } else if (k === "unclear") {
+          const names = st.extra;
+          say = names && names.length === 1 ? `Make the same turn on your cube: <b>${names[0]}</b>.` : "The screen is ahead of your cube.";
+          more = "Or undo it on screen.";
+        } else if (tab === "solve" && solveUI.status === "working") {
+          dot2 = "good";
+          say = "Finding the route…";
+        } else if (next) {
+          dot2 = k === "look" ? "warn" : "good";
+          say = word;
+          if (k === "hidden") {
+            more = "The camera can’t see this layer from here. Make the turn, then tip another side towards it.";
+            actions.unshift(["I made it", madeIt, "sm primary"]);
+          } else more = k === "look" ? "Hold the cube so the camera can see a whole side." : "Hold it like the cube on screen, front towards you. The screen follows.";
+        } else if (p && p.half) {
+          const hi = p.halfInfo;
+          dot2 = "good";
+          say = hi ? `Half way. Turn <b>${hi.move.name}</b> once more.` : "Half way. Finish the turn.";
+        } else if (p && p.offPath) {
           dot2 = "warn";
-          say = "I couldn’t tell which turn that was.";
-          more = "Turn it back, or make the same turn on screen.";
-        } else if (k === "turned") {
-          dot2 = "warn";
-          say = "Your cube is held a different way from the screen.";
-          const g = (face) => main.f[faceGrid(main.P, face)[(S - 1) / 2]];
-          more = N === 3 ? `Hold it with ${COLOR_NAMES3[g(2)]} facing the camera and ${COLOR_NAMES3[g(0)]} on top, like the cube on screen.` : "Turn the whole cube until the side facing the camera matches the Screen picture, top side up.";
-        } else if (k === "unsynced") {
-          dot2 = "bad";
-          say = "The screen doesn’t match your cube yet.";
-          more = "Scan your cube so the screen starts from the same position.";
-          actions = [btn("Scan my cube", startScan, "sm primary")];
-        } else if (k === "lost") {
-          dot2 = "bad";
-          say = "Your cube and the screen differ.";
-          more = "Hold it with the same front and top as on screen. If a turn was missed, undo it on your cube, or scan again.";
-          actions = [btn("Scan again", startScan, "sm")];
+          say = "That turn wasn’t on the route.";
+          more = "Turn it back, or press Solve again for a new route from here.";
+        } else if (p && p.index >= p.length) {
+          dot2 = "good";
+          say = "Solved. Nice work.";
+        } else {
+          dot2 = k === "look" ? "warn" : "good";
+          say = k === "look" ? "Show the camera any side of your cube." : "In step with your cube. Turn it and the screen turns too.";
         }
-        faces = [
-          el("figure", {}, mini(frontColours(main.P, main.f), N), el("figcaption", {}, "Screen")),
-          el("figure", {}, mini(st.seen && st.seen.length === S ? st.seen : new Array(S).fill(null), N), el("figcaption", {}, "Camera"))
-        ];
       }
-      const key = [st.mode, title, say, more, dot2, scanning ? sc.step + ":" + (sc.live || []).map((c) => c.sure >= 0.3 ? c.c : -1).join("") : "", st.seen ? st.seen.join("") : "", main.f.join("")].join("|");
+      const show = st.mode !== "off";
+      const key = [st.mode, title, say, more, dot2, facesKey, actions.map((a) => a[0]).join()].join("|");
       if (!force && key === sig) return;
       sig = key;
       box.hidden = !show;
@@ -10768,18 +11909,22 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       $("camSay").innerHTML = say;
       $("camMore").textContent = more;
       $("camDot").dataset.state = dot2;
-      put(Object.assign($("camFaces"), { innerHTML: "" }), faces);
-      put(Object.assign($("camActions"), { innerHTML: "" }), actions);
+      put(Object.assign($("camFaces"), { innerHTML: "" }), faces());
+      put(Object.assign($("camActions"), { innerHTML: "" }), actions.map(([label, fn, cls2]) => el("button", { class: "btn " + (cls2 || "sm"), type: "button", onclick: fn }, label)));
     }
+    const mirrorShown = (rgbs, N) => rgbs.map((_, k) => rgbs[k - k % N + N - 1 - k % N]);
     return {
       state: st,
       get on() {
         return !!(camera && camera.on);
       },
       init() {
+        const l = store.get("camColours2", null);
+        st.learned = l && l.means && l.means.length === 6 ? l : null;
         $("camSwitch").addEventListener("change", (e) => {
-          if (e.target.checked) turnOn();
-          else turnOff();
+          if (!e.target.checked) turnOff();
+          else if (tab === "learn" || tab === "guide") turnOn();
+          else startScan();
         });
         $("edScan").innerHTML = icon("camera") + "Scan your cube with the camera";
         $("edScan").onclick = startScan;
@@ -10792,16 +11937,17 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
       turnOn,
       turnOff,
       tick,
+      savePictures,
       beforeChange(prev, names) {
         if (st.applying || !camera || !camera.on) return;
         st.trail.unshift({ f: prev, names: names && names.length === 1 ? names : null });
         st.trail.length = Math.min(st.trail.length, 4);
-        st.actedKey = "";
       },
       onSet() {
         st.trail = [];
         st.synced = false;
-        st.actedKey = "";
+        st.good = st.missed = 0;
+        if (st.follower) st.follower.reset();
       },
       onTab() {
         if (st.mode === "off" || st.mode === "error" || st.mode === "starting") return;
@@ -10810,16 +11956,20 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
           return;
         }
         st.mode = modeForTab();
-        st.actedKey = "";
         if (st.mode !== "setup") st.note = "";
         render(true);
       },
       onSize() {
-        if (st.scan) cancelScan();
+        const was = !!st.scan;
+        st.scan = null;
+        st.follower = null;
         st.synced = false;
         st.trail = [];
-        st.actedKey = "";
-        st.seen = null;
+        st.view = null;
+        if (camera && camera.on) {
+          if (was) startScan();
+          else st.mode = modeForTab();
+        }
         render(true);
       },
       onProgress() {

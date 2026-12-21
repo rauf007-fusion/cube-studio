@@ -8,7 +8,11 @@ import { CATEGORIES, ITEMS, groupsIn, itemsIn, setupFor, goalReached, topArrows 
 import { PATTERN_DATA } from './algs-ll.js';
 import { solveCube } from './solver-api.js';
 import { createCamera } from './camera.js';
-import { classifyCube, readCells, rgbToLab, dist, PROTOS, SCAN_STEPS, faceGrid, frontColours, explain } from './vision.js';
+import { readCells, rgbToLab, PROTOS } from './vision.js';
+import { detectFaces, project } from './detect.js';
+import { turned } from './decode.js';
+import { createScanner } from './scanner.js';
+import { createFollower } from './follow.js';
 import { arrowsFor, partWayTurn } from './arrows.js';
 import { GUIDE_METHODS, GUIDE_METHOD_MAP, setupGuideStep, guideStepReached } from './guide.js';
 
@@ -1653,33 +1657,40 @@ function initChrome() {
 
 // ---------- camera: scan a real cube, then follow its turns ----------
 const cam = (() => {
-  const STILL = 8;
-  const SEEN_RUN = 4;
-  let camera = null, raf = 0, lastT = 0, sig = '';
+  let camera = null, raf = 0, nextAt = 0, sig = '';
   const st = {
-    mode: 'off',
+    mode: 'off',        // off | starting | error | scan | follow | setup | learn
     error: '', note: '',
-    scan: null,
-    means: store.get('camColours', null),
-    seen: null, seenKey: '', seenRun: 0, actedKey: '',
-    status: 'look', say: '', synced: false, lostAt: 0,
-    trail: [],
+    scan: null,         // { scanner, t0, sides: colours read so far, flash, unsure, seenAt }
+    follower: null,
+    faces: [], facesAt: 0, view: null,
+    status: 'look', extra: null,
+    good: 0, missed: 0, matchedAt: 0, synced: false,
+    trail: [],          // positions the screen left by itself (a click, a drag), newest first
     applying: false,
+    auto: false,        // keep a route ready: find a new one when a turn leaves it
+    shots: [],          // the last few pictures, kept only in memory, for the Save pictures button
+    timing: 0,
   };
-  const allowFor = (N) => (N >= 4 ? 2 : N === 3 ? 1 : 0);
   const modeForTab = () => (tab === 'setup' ? 'setup' : (tab === 'learn' || tab === 'guide') ? 'learn' : 'follow');
   const errText = (e) => {
     const inFrame = (() => { try { return window.self !== window.top; } catch (_) { return true; } })();
     if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError' || e.name === 'NotSupported' || e.name === 'InsecureContext')) {
       return inFrame
-        ? 'The camera can\u2019t be used while Cube Studio is shown inside another page, such as Claude\u2019s viewer. Open the downloaded copy in Chrome or Edge to use it.'
+        ? 'The camera can\u2019t be used while Cube Studio is shown inside another page, such as Claude\u2019s viewer. Open the online version or the downloaded copy in Chrome or Edge to use it.'
+        : e.name === 'NotSupported' || e.name === 'InsecureContext' ? 'This browser gives this page no camera. Open the online version in Chrome or Edge to use it.'
         : 'Camera access was blocked. Allow the camera for this page in your browser\u2019s site settings, then turn the switch on again.';
     }
     if (e && e.name === 'NotFoundError') return 'No camera was found. Plug one in, then turn the switch on again.';
     if (e && (e.name === 'NotReadableError' || e.name === 'AbortError')) return 'The camera is busy in another app. Close that app, then turn the switch on again.';
     return 'The camera could not start (' + ((e && e.name) || 'unknown error') + ').';
   };
+  const follower = () => {
+    if (!st.follower || st.follower.N !== main.P.N) { st.follower = Object.assign(createFollower(main.P), { N: main.P.N }); st.follower.teach(st.learned); }
+    return st.follower;
+  };
 
+  // ---- on and off ----
   async function turnOn(then) {
     if (camera && camera.on) { if (then) then(); return true; }
     st.mode = 'starting'; st.error = ''; render(true);
@@ -1693,7 +1704,7 @@ const cam = (() => {
     }
     if (st.mode === 'off') { camera.stop(); return false; }
     $('camSwitch').checked = true;
-    st.mode = modeForTab();
+    st.mode = modeForTab(); st.good = st.missed = 0; st.status = 'look';
     if (then) then();
     cancelAnimationFrame(raf); raf = requestAnimationFrame(loop);
     render(true);
@@ -1702,284 +1713,284 @@ const cam = (() => {
   function turnOff() {
     if (camera) camera.stop();
     cancelAnimationFrame(raf); raf = 0;
-    st.mode = 'off'; st.scan = null; st.note = ''; st.error = '';
+    st.mode = 'off'; st.scan = null; st.note = ''; st.error = ''; st.faces = []; st.view = null; st.shots = []; st.auto = false;
     $('camSwitch').checked = false;
     refreshHint(); render(true);
   }
   function loop(t) {
     raf = requestAnimationFrame(loop);
-    if (t - lastT < 75) return;
-    lastT = t;
+    if (t < nextAt) return;
+    const t0 = performance.now();
     tick();
+    const took = performance.now() - t0;
+    st.timing = st.timing * 0.9 + took * 0.1;
+    nextAt = t + Math.max(33, took * 1.6); // leave the 3D view room to breathe
   }
 
+  /** Read one frame and act on it. */
   function tick() {
     if (!camera || !camera.ready) return;
-    const { w, h } = camera.size;
-    const feed = $('camFeed'), ov = $('camOverlay');
-    if (ov.width !== w || ov.height !== h) { ov.width = w; ov.height = h; feed.style.setProperty('--ar', `${w} / ${h}`); }
-    if (st.mode === 'scan' && st.scan) tickScan();
-    else if (st.mode === 'follow') tickFollow();
-    else draw(null);
+    const { w, h } = camera.size, ov = $('camOverlay');
+    if (ov.width !== w || ov.height !== h) { ov.width = w; ov.height = h; $('camFeed').style.setProperty('--ar', `${w} / ${h}`); }
+    const scanning = st.mode === 'scan' && st.scan;
+    if (scanning || st.mode === 'follow') {
+      const fr = camera.grab(), now = performance.now();
+      if (!fr) return;
+      const faces = detectFaces(fr.data, fr.w, fr.h, scanning ? st.scan.N : main.P.N);
+      st.scale = fr.scale;
+      if (faces.length) { st.faces = faces; st.facesAt = now; } else if (now - st.facesAt > 180) st.faces = [];
+      if (!st.shots.length || now - st.shots[st.shots.length - 1].t > 260) { st.shots.push({ t: now, c: camera.snapshot() }); if (st.shots.length > 24) st.shots.shift(); }
+      if (scanning) tickScan(faces, now); else tickFollow(faces, now);
+    } else st.faces = [];
+    draw();
     render();
   }
 
+  // ---- scan ----
   function startScan() {
     const go = () => {
-      st.scan = { N: main.P.N, step: 0, caps: [], prev: null, still: 0, armed: false, hist: [], live: null, flash: 0 };
-      st.mode = 'scan'; st.note = '';
+      const N = main.P.N;
+      st.scan = { N, scanner: createScanner(N), t0: performance.now(), flash: 0, unsure: false, again: false };
+      st.mode = 'scan'; st.note = ''; st.view = null; st.faces = [];
       refreshHint(); render(true);
     };
     if (camera && camera.on) go(); else turnOn(go);
   }
-  function tickScan() {
-    const sc = st.scan, N = sc.N, sample = camera.sample(N);
-    if (!sample) return;
-    const labs = sample.rgbs.map(rgbToLab);
-    const moved = sc.prev ? Math.max(...labs.map((l, i) => dist(l, sc.prev[i]))) : 99;
-    sc.prev = labs;
-    const flat = sample.rough.filter((r) => r < 70).length >= N * N - 1;
-    if (moved < 9 && flat) sc.still++;
-    else { sc.still = 0; if (moved > 16) sc.armed = true; }
-    sc.hist.push(sample.rgbs); if (sc.hist.length > 4) sc.hist.shift();
-    sc.live = readCells(labs, st.means || PROTOS);
-    if (sc.armed && sc.still >= STILL && isNewFace(labs)) capture();
-    draw(sc.live);
-  }
-  function isNewFace(labs) {
-    const sc = st.scan, S = sc.N * sc.N;
-    if (!sc.caps.length) return true;
-    const lastLabs = sc.caps[sc.caps.length - 1].labs;
-    const differ = labs.filter((l, i) => dist(l, lastLabs[i]) > 20).length;
-    if (differ < Math.ceil(S * 0.34)) return false;
-    if (sc.N === 3) return sc.caps.every((c) => dist(c.labs[4], labs[4]) > 16);
-    return true;
+  function tickScan(faces, now) {
+    const sc = st.scan, e = sc.scanner.frame(faces, now);
+    const v = sc.scanner.view;
+    sc.again = !!v && now - v.t < 200;
+    if (e === 'new' || e === 'done' || (e === 'unsure' && sc.count !== sc.scanner.sides.length)) { sc.flash = now; audio.click(); }
+    sc.count = sc.scanner.sides.length;
+    if (e === 'unsure') sc.unsure = true;
+    if (e === 'done') finishScan(sc.scanner.result);
   }
   function capture() {
-    const sc = st.scan;
-    if (!sc || sc.step >= 6 || !sc.hist.length) return;
-    const k = sc.hist.length, rgbs = sc.hist[0].map((_, i) => [0, 1, 2].map((ch) => Math.round(sc.hist.reduce((a, h) => a + h[i][ch], 0) / k)));
-    const step = SCAN_STEPS[sc.step], labs = rgbs.map(rgbToLab);
-    sc.caps.push({ rgbs, labs, grid: faceGrid(main.P, step.face, step.up), cells: readCells(labs, st.means || PROTOS) });
-    sc.step++; sc.armed = false; sc.still = 0; sc.flash = performance.now();
-    audio.click();
-    if (sc.step === 6) finishScan(); else render(true);
+    const sc = st.scan; if (!sc) return;
+    const e = sc.scanner.take();
+    if (e) { sc.flash = performance.now(); audio.click(); }
+    if (e === 'unsure') sc.unsure = true;
+    if (e === 'done') finishScan(sc.scanner.result); else render(true);
   }
-  function back() {
-    const sc = st.scan;
-    if (!sc || !sc.caps.length) return;
-    sc.caps.pop(); sc.step--; sc.armed = false; sc.still = 0;
-    render(true);
-  }
-  function finishScan() {
-    const sc = st.scan, Pz = main.P, rgbs = new Array(Pz.SIZE);
-    for (const c of sc.caps) c.grid.forEach((fi, k) => { rgbs[fi] = c.rgbs[k]; });
-    const res = classifyCube(rgbs, sc.N, (g) => Pz.validate(g, COLOR_NAMES).ok);
-    st.means = res.means; store.set('camColours', res.means);
-    st.scan = null;
-    st.note = res.valid
-      ? 'Scanned. Check the colours against your cube and fix any by painting, then press Solve this position.'
-      : 'Scanned, but some colours don\u2019t add up. The list below says what. Fix them by painting, or scan again in brighter, even light.';
-    if (tab !== 'setup') setTab('setup');
-    st.mode = 'setup';
-    setDraft(res.f, true);
-    render(true);
-  }
-  function cancelScan() { st.scan = null; st.mode = modeForTab(); refreshHint(); render(true); }
+  function back() { const sc = st.scan; if (!sc || !sc.scanner.sides.length) return; sc.scanner.undo(); sc.unsure = false; render(true); }
+  function cancelScan() { st.scan = null; st.mode = modeForTab(); st.status = 'look'; refreshHint(); render(true); }
 
-  function tickFollow() {
-    const Pz = main.P, N = Pz.N, sample = camera.sample(N);
-    if (!sample) return;
-    const cells = readCells(sample.rgbs.map(rgbToLab), st.means || PROTOS);
-    const seen = cells.map((c) => (c.sure >= 0.3 ? c.c : -1)), key = seen.join(',');
-    st.seen = seen;
-    if (key === st.seenKey) st.seenRun++; else { st.seenKey = key; st.seenRun = 1; }
-    draw(cells.map((c, i) => ({ c: seen[i], sure: c.sure })));
-    const unsure = seen.filter((x) => x < 0).length, allow = allowFor(N);
-    if (st.seenRun < SEEN_RUN || unsure > allow) { if (st.seenRun >= SEEN_RUN * 4 && unsure > allow) setStatus('look'); return; }
-    if (view.busy || key === st.actedKey) return;
-    if (tab === 'solve' && solveUI.status === 'working') return;
-    st.actedKey = key;
-    const now = frontColours(Pz, main.f);
-    if (st.trail.length && !sameish(seen, now, allow)) {
-      const t = st.trail.find((x) => sameish(seen, frontColours(Pz, x.f), allow));
-      if (t) { setStatus('behind', t.names); return; }
-    }
-    const p = tab === 'solve' && solveP && !solveP.stuck && solveP.c === main ? solveP : null;
-    const e = explain(Pz, main.f, seen, p ? p.states.slice(p.index) : null, allow);
-    if (e.kind === 'same') { st.trail = []; st.synced = true; setStatus('good'); return; }
-    if (e.kind === 'path') { apply(p.moves.slice(p.index, p.index + e.to)); setStatus('good'); return; }
-    if (e.kind === 'move') { apply([e.name]); setStatus('good'); return; }
-    if (e.kind === 'unclear') { setStatus('unclear'); return; }
-    if (e.kind === 'turned') { setStatus('turned'); return; }
-    st.lostAt = performance.now(); setStatus(st.synced ? 'lost' : 'unsynced');
+  /** The scan read as a real cube: put it on screen, find the route, and start following. */
+  function finishScan(res) {
+    const sc = st.scan, P = main.P, secs = (performance.now() - sc.t0) / 1000;
+    const f = asHeld(P, res, sc.scanner.view);
+    st.learned = { means: res.means, W: res.W, mirrored: res.mirrored };
+    store.set('camColours2', st.learned);
+    st.scan = null; st.follower = null; st.trail = [];
+    st.lastScan = { secs, cost: res.cost, margin: res.margin };
+    setCube(main, f, null, 'set');
+    st.mode = 'follow'; st.status = 'look'; st.synced = true; st.good = st.missed = 0; st.auto = true;
+    if (tab !== 'solve') setTab('solve');
+    st.mode = 'follow';
+    display(); refreshHint();
+    if (P.isSolved(main.f)) toast(`Scanned in ${secs.toFixed(1)} s. This cube is already solved.`);
+    else { toast(`Scanned in ${secs.toFixed(1)} s`); runSolve(); }
+    render(true);
   }
-  const sameish = (seen, want, allow) => { let u = 0; for (let i = 0; i < want.length; i++) { if (seen[i] < 0) { if (++u > allow) return false; } else if (seen[i] !== want[i]) return false; } return true; };
+  /** Turn the whole scanned cube so the screen shows it as it is held: the side the camera sees is the back. */
+  function asHeld(P, res, v) {
+    if (!v || !res.views[v.side]) return res.f;
+    const N = P.N, S = P.S, T = turned(N), at = res.views[v.side], flip = (k) => (res.mirrored ? k - k % N + N - 1 - k % N : k);
+    const place = (k) => at.face * S + T[at.turn][flip(T[v.turn][flip(k)])];
+    for (const R of P.ROTATIONS) if (R.dest[place(0)] === 5 * S && R.dest[place(1)] === 5 * S + 1) return P.applyAll(res.f, R.moves);
+    return res.f;
+  }
+  /** Take the best reading so far to the Set up tab, to be checked by eye. */
+  function useAnyway() {
+    const sc = st.scan, r = sc && (sc.scanner.last || sc.scanner.read());
+    if (!r) return;
+    st.learned = { means: r.means, W: r.W, mirrored: r.mirrored }; st.scan = null; st.follower = null;
+    if (tab !== 'setup') setTab('setup');
+    st.mode = 'setup'; st.auto = true;
+    st.note = 'This is my best reading. Check it against your cube, fix any sticker by painting, then press Solve this position.';
+    setDraft(r.f, true); render(true);
+  }
+
+  // ---- follow ----
+  function tickFollow(faces, now) {
+    if (view.busy) return;
+    if (st.auto && tab === 'solve' && !solveP && solveUI.status === 'idle' && !main.P.isSolved(main.f)) runSolve();
+    const p = tab === 'solve' && solveP && !solveP.stuck && solveP.c === main ? solveP : null;
+    // a whole-cube turn on the route changes nothing the camera could check: the screen just makes it
+    if (st.auto && p && !p.playing && p.index < p.length && main.P.MOVES[p.moves[p.index]].isRotation && st.good > 2) { apply([p.moves[p.index]]); follower().reset(); return; }
+    const o = follower().frame(faces, main.f, p ? p.states.slice(p.index) : [], p ? p.moves.slice(p.index) : [], st.trail, now);
+    if (!o) { if (st.missed && now - st.facesAt > 1500) st.missed = 0; if (now - st.facesAt > 1200 && st.status !== 'lost') setStatus('look'); st.view = null; return; }
+    st.view = o;
+    if (o.kind === 'none') { st.missed++; if (st.missed > 45 && now - st.matchedAt > 3500) setStatus(st.synced ? 'lost' : 'unsynced'); return; }
+    st.missed = 0; st.matchedAt = now;
+    if (o.kind === 'same') { st.good++; st.trail = []; if (st.good > 3) st.synced = true; setStatus(o.hidden ? 'hidden' : 'good'); return; }
+    if (o.kind === 'unclear' || !o.act) return;
+    if (o.kind === 'back') { setStatus('behind', o.names); return; }
+    if (o.kind === 'path') { apply(p.moves.slice(p.index, p.index + o.to)); setStatus('good'); return; }
+    // some other turn: follow it, then find a route from there
+    apply(o.names); setStatus('good');
+    if (st.auto && tab === 'solve' && solveP && solveP.offPath && !main.P.isSolved(main.f)) { toast(`You turned ${o.names.join(' ')}. Here is a new route from there.`); runSolve(); }
+  }
   function apply(names) {
     st.applying = true;
     try { execute(names, { source: 'user' }); } finally { st.applying = false; }
     st.trail = []; st.synced = true;
   }
-  function setStatus(kind, extra) { st.status = kind; st.statusExtra = extra || null; render(); }
+  function setStatus(kind, extra) { st.status = kind; st.extra = extra || null; }
+  /** Said by hand: the turn the camera can't see has been made. */
+  function madeIt() { const p = solveP; if (p && p.c === main && !p.stuck && p.index < p.length) { apply([p.moves[p.index]]); setStatus('good'); render(true); } }
 
-  function draw(cells) {
-    const ov = $('camOverlay'), g = ov.getContext('2d'), gd = camera.guide();
+  // ---- drawing on the picture ----
+  /** From a side's own coordinates (x right, y up, 0 in the middle, 1 per sticker, side upright) to video pixels. */
+  function placer(face, turn, N, mirrored) {
+    const m = (N - 1) / 2;
+    return (x, y) => {
+      let row = m - y, col = x + m;
+      for (let i = 0; i < turn; i++) [row, col] = [N - 1 - col, row];
+      if (mirrored) col = N - 1 - col;
+      const [px, py] = project(face.H, col, row);
+      return [px * st.scale, py * st.scale];
+    };
+  }
+  function draw() {
+    const ov = $('camOverlay'), g = ov.getContext('2d'), now = performance.now();
     g.clearRect(0, 0, ov.width, ov.height);
-    if (!gd.side) return;
-    const N = st.mode === 'scan' && st.scan ? st.scan.N : main.P.N, cell = gd.side / N, lw = Math.max(2, gd.side / 140);
-    g.fillStyle = 'rgba(4, 6, 10, 0.5)';
-    g.beginPath(); g.rect(0, 0, ov.width, ov.height); g.roundRect(gd.x, gd.y, gd.side, gd.side, cell * 0.18); g.fill('evenodd');
-    const flash = st.scan && performance.now() - st.scan.flash < 350;
-    g.lineWidth = lw * (flash ? 2.5 : 1.4); g.strokeStyle = flash ? '#46d08f' : 'rgba(255,255,255,0.95)';
-    g.beginPath(); g.roundRect(gd.x, gd.y, gd.side, gd.side, cell * 0.18); g.stroke();
-    g.lineWidth = lw * 0.6; g.strokeStyle = 'rgba(255,255,255,0.35)';
-    g.beginPath();
-    for (let k = 1; k < N; k++) { g.moveTo(gd.x + k * cell, gd.y); g.lineTo(gd.x + k * cell, gd.y + gd.side); g.moveTo(gd.x, gd.y + k * cell); g.lineTo(gd.x + gd.side, gd.y + k * cell); }
-    g.stroke();
-    if (cells) cells.forEach((c, i) => {
-      const cx = gd.x + (i % N + 0.5) * cell, cy = gd.y + (Math.floor(i / N) + 0.5) * cell, r = cell * 0.13;
-      g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2);
-      if (c.c >= 0 && c.sure >= 0.3) {
-        g.lineWidth = lw * 2.6; g.strokeStyle = 'rgba(8, 10, 14, 0.75)'; g.stroke();
-        g.lineWidth = lw * 1.1; g.strokeStyle = '#fff'; g.stroke();
-        g.fillStyle = STICKER_HEX[c.c]; g.fill();
+    const lw = Math.max(2, ov.height / 240), sc = st.mode === 'scan' ? st.scan : null;
+    const flash = sc && now - sc.flash < 400;
+    const main0 = st.view && st.view.face;
+    for (const f of st.faces) {
+      const pts = f.corners.map(([x, y]) => [x * st.scale, y * st.scale]);
+      const known = sc ? sc.scanner.tracks.some((t) => t.face === f && t.side >= 0) : st.status === 'good' || st.status === 'hidden';
+      g.lineJoin = 'round';
+      const path = () => { g.beginPath(); pts.forEach((p, i) => (i ? g.lineTo(...p) : g.moveTo(...p))); g.closePath(); };
+      path(); g.lineWidth = lw * (flash ? 5 : 3.2); g.strokeStyle = 'rgba(6, 10, 18, 0.55)'; g.stroke();
+      path(); g.lineWidth = lw * (flash ? 3.4 : 1.8); g.strokeStyle = known ? '#3ddc8b' : '#ffffff'; g.stroke();
+      if (flash) { path(); g.fillStyle = 'rgba(61, 220, 139, 0.22)'; g.fill(); }
+      if (sc) for (const c of f.cells) {
+        g.beginPath(); g.arc(c.x * st.scale, c.y * st.scale, Math.max(3, f.cell * st.scale * 0.1), 0, 7);
+        g.fillStyle = c.ok ? '#fff' : 'rgba(255,255,255,0.25)'; g.fill(); g.lineWidth = lw * 0.7; g.strokeStyle = 'rgba(6,10,18,.6)'; g.stroke();
       }
-      else { g.lineWidth = lw; g.strokeStyle = 'rgba(255,255,255,0.7)'; g.setLineDash([lw * 2, lw * 2]); g.stroke(); g.setLineDash([]); }
-    });
-    if (st.mode === 'scan' && st.scan && st.scan.armed && st.scan.still > 1) {
-      const f = Math.min(1, st.scan.still / STILL);
-      g.lineWidth = lw * 2.2; g.strokeStyle = '#46d08f';
-      g.beginPath(); g.arc(gd.x + gd.side - cell * 0.02, gd.y + cell * 0.02, cell * 0.16, -Math.PI / 2, -Math.PI / 2 + f * Math.PI * 2); g.stroke();
     }
-    if (st.mode === 'follow' && settings.arrows) {
+    if (st.mode === 'follow' && settings.arrows && main0 && st.faces.includes(main0) && st.view.kind !== 'none') {
       const p = activePlayer();
       if (p && p.c === main && !p.offPath && p.index < p.length) {
-        const mv = p.half && p.halfInfo ? p.halfInfo.move : main.P.MOVES[p.moves[p.index]];
-        const bg = p.half && p.halfInfo ? p.halfInfo.badge : null;
-        drawArrows(g, gd, N, mv, bg);
+        const half = p.half && p.halfInfo, mv = half ? p.halfInfo.move : main.P.MOVES[p.moves[p.index]];
+        drawArrows(g, placer(main0, st.view.view.turn, main.P.N, follower().mirrored), st.view.view.face, main.P.N, mv, half ? p.halfInfo.badge : null);
       }
     }
   }
-  function drawArrows(g, gd, N, move, badgeText = null) {
-    const cell = gd.side / N, cx = gd.x + gd.side / 2, cy = gd.y + gd.side / 2;
-    const X = (x) => cx + x * cell, Y = (y) => cy - y * cell;
-    let badged = false;
+  /** The next turn's arrows, laid flat on the side the camera sees. */
+  function drawArrows(g, at, face, N, move, badgeText) {
+    const poly = (pts, colour) => { g.beginPath(); pts.forEach((q, i) => (i ? g.lineTo(...at(...q)) : g.moveTo(...at(...q)))); g.closePath(); g.fillStyle = colour; g.fill(); };
     for (const it of arrowsFor(main.P, move)) {
-      if (it.face !== 2) continue;
-      const fillCol = move.isRotation ? '#9333ea' : '#2860ff';
-      const rimCol = move.isRotation ? 'rgba(247,232,255,0.95)' : 'rgba(220,250,255,0.95)';
-      for (const [colour, wide] of [['rgba(7,11,22,0.72)', 2.05], [rimCol, 1.55], [fillCol, 1]]) {
-        g.strokeStyle = g.fillStyle = colour; g.lineCap = 'round'; g.lineJoin = 'round';
-        const w = cell * 0.16 * wide, hw = cell * 0.27 * (wide > 1 ? 1.22 : 1), hl = cell * 0.36 * (wide > 1 ? 1.12 : 1);
-        g.lineWidth = w;
-        let tip, dir;
-        if (it.kind === 'line') {
-          const half = N / 2 - 0.3, d = [it.dir[0], -it.dir[1]];
-          const a = [X(it.at[0] - it.dir[0] * half), Y(it.at[1] - it.dir[1] * half)];
-          tip = [X(it.at[0] + it.dir[0] * half), Y(it.at[1] + it.dir[1] * half)];
-          dir = d;
-          g.beginPath(); g.moveTo(...a); g.lineTo(tip[0] - d[0] * hl * 0.9, tip[1] - d[1] * hl * 0.9); g.stroke();
-        } else {
-          const r = Math.max(0.62, N * 0.3) * cell, a0 = 0.42 * Math.PI, a1 = a0 + 1.42 * Math.PI;
-          const sgn = it.ccw ? -1 : 1, ang = (a) => sgn * a;
-          g.beginPath(); g.arc(cx, cy, r, ang(a0), ang(a1 - 0.12), !it.ccw ? false : true); g.stroke();
-          const e = ang(a1);
-          tip = [cx + r * Math.cos(e), cy + r * Math.sin(e)];
-          dir = it.ccw ? [Math.sin(e), -Math.cos(e)] : [-Math.sin(e), Math.cos(e)];
-          tip = [tip[0] + dir[0] * hl * 0.55, tip[1] + dir[1] * hl * 0.55];
-        }
-        const n = [-dir[1], dir[0]], b = [tip[0] - dir[0] * hl, tip[1] - dir[1] * hl];
-        g.beginPath(); g.moveTo(...tip); g.lineTo(b[0] + n[0] * hw, b[1] + n[1] * hw); g.lineTo(b[0] - n[0] * hw, b[1] - n[1] * hw); g.closePath(); g.fill();
+      if (it.face !== face) continue;
+      let line = [];
+      if (it.kind === 'line') {
+        const half = N / 2 - 0.28;
+        for (let i = 0; i <= 8; i++) { const t = -half + (2 * half) * i / 8; line.push([it.at[0] + it.dir[0] * t, it.at[1] + it.dir[1] * t]); }
+      } else {
+        const r = Math.max(0.62, N * 0.3), sgn = it.ccw ? 1 : -1;
+        for (let i = 0; i <= 28; i++) { const a = -0.42 * Math.PI + (i / 28) * 1.42 * Math.PI; line.push([r * Math.cos(sgn * a), r * Math.sin(sgn * a)]); }
       }
-      const bLabel = badgeText != null ? String(badgeText) : (it.double ? '2' : null);
-      if (bLabel && !badged) {
-        badged = true;
-        const isOne = bLabel === '1';
-        let at;
-        if (it.kind === 'arc') at = [cx, cy];
-        else {
-          let px = -it.dir[1], py = it.dir[0];
-          if (it.at[0] * px + it.at[1] * py > 0) { px = -px; py = -py; }
-          at = [X(it.at[0] + px * 0.44), Y(it.at[1] + py * 0.44)];
+      const n = line.length, fill = move.isRotation ? '#9333ea' : '#2860ff';
+      for (const [colour, grow] of [['rgba(7,11,22,0.72)', 0.11], ['rgba(225,248,255,0.96)', 0.06], [fill, 0]]) {
+        const w = 0.09 + grow, hw = 0.25 + grow * 1.5, hl = 0.42 + grow, L = [], R = [];
+        const tip = line[n - 1], q = line[n - 3], d0 = Math.hypot(tip[0] - q[0], tip[1] - q[1]), dir = [(tip[0] - q[0]) / d0, (tip[1] - q[1]) / d0], nrm = [-dir[1], dir[0]];
+        const neck = [tip[0] - dir[0] * (0.42 - 0.06), tip[1] - dir[1] * (0.42 - 0.06)];
+        for (let i = 0; i < n; i++) {
+          const c = line[i]; if ((c[0] - neck[0]) * dir[0] + (c[1] - neck[1]) * dir[1] > 0 && Math.hypot(c[0] - tip[0], c[1] - tip[1]) < 0.5) break;
+          const a = line[Math.max(0, i - 1)], b = line[Math.min(n - 1, i + 1)], l = Math.hypot(b[0] - a[0], b[1] - a[1]), k = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
+          L.push([c[0] + k[0] * w, c[1] + k[1] * w]); R.push([c[0] - k[0] * w, c[1] - k[1] * w]);
         }
-        g.save(); g.translate(at[0], at[1]); g.scale(-1, 1);
-        g.fillStyle = isOne ? '#061812' : '#090e1c'; g.beginPath(); g.arc(0, 0, cell * 0.23, 0, Math.PI * 2); g.fill();
-        g.strokeStyle = isOne ? '#e0fff3' : '#d8fbff'; g.lineWidth = Math.max(2, cell * 0.03); g.stroke();
-        g.fillStyle = isOne ? '#0fb978' : '#2458ff'; g.beginPath(); g.arc(0, 0, cell * 0.19, 0, Math.PI * 2); g.fill();
-        g.fillStyle = '#fff'; g.font = `800 ${Math.round(cell * 0.26)}px system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(bLabel, 0, cell * 0.02);
+        L.push([neck[0] + nrm[0] * w, neck[1] + nrm[1] * w]); R.push([neck[0] - nrm[0] * w, neck[1] - nrm[1] * w]);
+        poly([...L, ...R.reverse()], colour);
+        const t2 = [tip[0] + dir[0] * grow * 1.6, tip[1] + dir[1] * grow * 1.6], base = [tip[0] - dir[0] * hl, tip[1] - dir[1] * hl];
+        poly([t2, [base[0] + nrm[0] * hw, base[1] + nrm[1] * hw], [base[0] - nrm[0] * hw, base[1] - nrm[1] * hw]], colour);
+      }
+      const label = badgeText != null ? String(badgeText) : it.double ? '2' : null;
+      if (label) {
+        const mid = it.kind === 'arc' ? [0, 0] : it.at, [x, y] = at(...mid), [x1, y1] = at(mid[0] + 0.3, mid[1]), r = Math.max(9, Math.hypot(x1 - x, y1 - y));
+        g.save(); g.translate(x, y); g.scale(-1, 1); // the picture is shown mirrored, so the figure is mirrored back
+        g.beginPath(); g.arc(0, 0, r, 0, 7); g.fillStyle = label === '1' ? '#0fb978' : '#2458ff'; g.fill(); g.lineWidth = r * 0.14; g.strokeStyle = '#fff'; g.stroke();
+        g.fillStyle = '#fff'; g.font = `800 ${Math.round(r * 1.25)}px system-ui, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(label, 0, r * 0.08);
         g.restore();
+        if (it.kind === 'line') badgeText = null;
       }
     }
   }
 
+  /** Save the last few pictures as one image, so a misread can be looked into. Nothing leaves this computer by itself. */
+  function savePictures() {
+    const s = st.shots; if (!s.length) return;
+    const w = s[0].c.width, h = s[0].c.height, cols = 4, rows = Math.ceil(s.length / cols), c = document.createElement('canvas');
+    c.width = w * cols; c.height = h * rows; const g = c.getContext('2d');
+    s.forEach((x, i) => g.drawImage(x.c, (i % cols) * w, Math.floor(i / cols) * h));
+    c.toBlob((b) => { const a = el('a', { href: URL.createObjectURL(b), download: 'cube-camera-pictures.jpg' }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Saved to your Downloads folder'); }, 'image/jpeg', 0.94);
+  }
+
+  // ---- the card ----
   const mini = (cols, N) => el('div', { class: 'mini', style: `grid-template-columns: repeat(${N}, 1fr)` }, cols.map((c) => el('i', { class: c == null ? '' : c < 0 ? 'kq' : 'k' + c })));
+  const nameCells = (rgbs) => { const m = st.learned ? st.learned.means : PROTOS; return readCells(rgbs.map(rgbToLab), m).map((c) => c.c); };
   function render(force) {
-    const box = $('cam');
-    const show = st.mode !== 'off';
-    const scanning = st.mode === 'scan' && st.scan;
-    const sc = st.scan, N = scanning ? sc.N : main.P.N, S = N * N;
-    let title = 'Camera', say = '', more = '', dot = '', faces = [], actions = [];
-    const btn = (label, fn, cls = 'sm') => el('button', { class: 'btn ' + cls, type: 'button', onclick: fn }, label);
-    if (st.mode === 'error') { title = 'Camera off'; say = st.error; dot = 'bad'; actions = [btn('Close', () => { st.mode = 'off'; render(true); })]; }
-    else if (st.mode === 'starting') { title = 'Starting the camera\u2026'; say = 'Your browser may ask for permission first.'; actions = [btn('Cancel', turnOff, 'sm quiet')]; }
+    const box = $('cam'), scanning = st.mode === 'scan' && st.scan, sc = st.scan, N = scanning ? sc.N : main.P.N, S = N * N;
+    let title = 'Camera', say = '', more = '', dot = '', faces = () => [], facesKey = '', actions = [];
+    if (st.mode === 'error') { title = 'Camera off'; say = st.error; dot = 'bad'; actions = [['Close', () => { st.mode = 'off'; render(true); }]]; }
+    else if (st.mode === 'starting') { title = 'Starting the camera\u2026'; say = 'Your browser may ask for permission first.'; actions = [['Cancel', turnOff, 'sm quiet']]; }
     else if (scanning) {
-      const step = SCAN_STEPS[Math.min(sc.step, 5)];
-      title = `Scan · side ${Math.min(sc.step + 1, 6)} of 6`;
-      say = step.say;
-      more = (sc.step === 0 && !sc.armed ? 'Fill the square with the side, stickers lined up with the grid. ' : '') + step.more + ' It is taken when you hold still.';
-      dot = sc.still > 2 ? 'good' : 'warn';
-      faces = SCAN_STEPS.map((_, k) => {
-        const cap = sc.caps[k], cells = cap ? cap.cells.map((c) => c.c) : k === sc.step && sc.live ? sc.live.map((c) => (c.sure >= 0.3 ? c.c : -1)) : new Array(S).fill(null);
-        return el('figure', { class: k === sc.step ? 'now' : '' }, mini(cells, N), el('figcaption', {}, String(k + 1)));
-      });
-      actions = [btn('Take this side', capture, 'sm primary'), btn('Back', back), btn('Cancel', cancelScan, 'sm quiet')];
-      actions[1].disabled = !sc.caps.length;
+      const sides = sc.scanner.sides, n = sides.length, late = performance.now() - sc.t0 > 20000;
+      title = n < 6 ? `Scan \u00b7 ${n} of 6 sides` : 'Checking\u2026';
+      const seeing = st.faces.length > 0;
+      dot = seeing ? 'good' : 'warn';
+      if (n === 0) { say = 'Hold your cube up to the camera.'; more = 'Any side first. No need to line it up or hold it still.'; }
+      else if (n < 6) {
+        say = sc.again ? (n < 4 ? 'Got it. Turn the cube to the next side.' : n === 4 ? 'Got it. Now show the top.' : 'Got it. Now show the bottom.') : seeing ? 'Reading this side\u2026' : n < 4 ? 'Show the next side.' : n === 4 ? 'Show the top.' : 'Show the bottom.';
+        more = 'Go round the four sides, then the top and the bottom. Any order works, and tilting it to show two sides at once is quicker.';
+      } else {
+        say = 'Almost there. Show me the sides again, one after another.';
+        more = 'One or two colours are still in doubt. Turn any glare away from the camera.';
+        dot = 'warn';
+      }
+      if (late && n < 6 && !seeing) more = 'I can\u2019t make out a side yet. Bring the cube closer, keep your fingers off the stickers, and avoid a bright window behind you.';
+      facesKey = sides.map((s) => s.n).join() + n;
+      faces = () => Array.from({ length: 6 }, (_, k) => el('figure', { class: k === n ? 'now' : k < n ? 'done' : '' }, mini(sides[k] ? nameCells(mirrorShown(sides[k].rgbs, N)) : new Array(S).fill(null), N), el('figcaption', {}, String(k + 1))));
+      if (n === 6) actions.push(['Use it, I\u2019ll check', useAnyway, 'sm primary']);
+      if (N === 2 && n < 6 && seeing) actions.push(['Take this side', capture]);
+      if (n) actions.push(['Undo last', back]);
+      if (late || n === 6) actions.push(['Save pictures', savePictures, 'sm quiet']);
+      actions.push(['Cancel', cancelScan, 'sm quiet']);
     } else if (st.mode === 'setup') {
-      title = 'Camera';
-      say = st.note || `Scan your ${N}\u00d7${N}: show the camera each side in turn and the colours fill in here.`;
+      say = st.note || `Scan your ${N}\u00d7${N}: show the camera its six sides and it fills in here.`;
       dot = st.note ? 'good' : '';
-      actions = [btn('Scan my cube', startScan, 'sm primary')];
+      actions = [['Scan my cube', startScan, 'sm primary']];
     } else if (st.mode === 'learn') {
       say = 'The camera follows your cube on the Play and Solve tabs.';
     } else if (st.mode === 'follow') {
       title = 'Following your cube';
       const p = tab === 'solve' && solveP && solveP.c === main ? solveP : null;
-      const next = p && !p.stuck && p.index < p.length ? p.moves[p.index] : null;
-      const invisible = next && frontColours(main.P, main.f).join() === frontColours(main.P, p.states[p.index + 1]).join();
-      const k = st.status;
-      if (k === 'good' || k === 'look') {
-        dot = k === 'good' ? 'good' : 'warn';
-        if (next) {
-          say = `Next <b>${next}</b> ${main.P.describe(next).toLowerCase()}.`;
-          more = invisible ? 'The camera can\u2019t see this turn from the front. Press \u2192 or Step forward once you\u2019ve made it.' : 'Make it on your cube; the screen follows.';
-        } else if (p && p.half) {
-          const hi = p.halfInfo;
-          say = hi ? `Part way (${hi.badge === '1' ? '1 turn left' : 'almost there'}): make <b>${hi.move.name}</b> to finish <b>${p.moves[p.index]}</b>.` : `Part way. Finish the turn: <b>${p.moves[p.index]}</b>.`;
-          more = 'Or turn it back, and the screen goes back too.';
-        } else if (p && p.offPath) {
-          dot = 'warn'; say = 'That turn wasn\u2019t on the route.';
-          more = 'Undo it on your cube and the screen follows you back, or press Solve again to get a new route from here.';
-        } else if (p && p.index >= p.length) say = 'Solved. Nice work.';
-        else say = k === 'good' ? 'In step with your cube. Turn it and the screen turns too.' : 'Hold the front of your cube in the square, top side up.';
-        if (k === 'look' && !(p && p.stuck)) more = 'Hold the front of your cube in the square, top side up, like the cube on screen.';
+      const next = p && !p.stuck && p.index < p.length ? p.moves[p.index] : null, k = st.status;
+      const word = next ? `Next <b>${next}</b> ${main.P.describe(next).toLowerCase()}.` : '';
+      actions = [['Scan again', startScan, 'sm quiet']];
+      if (k === 'lost' || k === 'unsynced') {
+        dot = 'bad';
+        say = k === 'lost' ? 'Your cube and the screen differ.' : 'The screen doesn\u2019t match your cube yet.';
+        more = k === 'lost' ? 'Hold it still for a moment with a whole side showing. If that doesn\u2019t help, scan it again; it takes a few seconds.' : 'Scan it so the screen starts from the same position.';
+        actions = [['Scan my cube', startScan, 'sm primary'], ['Save pictures', savePictures, 'sm quiet']];
       } else if (k === 'behind') {
-        dot = 'warn';
-        const names = st.statusExtra;
-        say = names && names.length === 1 ? `Make the same turn on your cube: <b>${names[0]}</b>.` : 'The screen is ahead of your cube. Make the same turns on your cube, or scan it again.';
-      } else if (k === 'unclear') { dot = 'warn'; say = 'I couldn\u2019t tell which turn that was.'; more = 'Turn it back, or make the same turn on screen.'; }
-      else if (k === 'turned') {
-        dot = 'warn'; say = 'Your cube is held a different way from the screen.';
-        const g = (face) => main.f[faceGrid(main.P, face)[(S - 1) / 2]];
-        more = N === 3 ? `Hold it with ${COLOR_NAMES[g(2)]} facing the camera and ${COLOR_NAMES[g(0)]} on top, like the cube on screen.` : 'Turn the whole cube until the side facing the camera matches the Screen picture, top side up.';
-      }
-      else if (k === 'unsynced') { dot = 'bad'; say = 'The screen doesn\u2019t match your cube yet.'; more = 'Scan your cube so the screen starts from the same position.'; actions = [btn('Scan my cube', startScan, 'sm primary')]; }
-      else if (k === 'lost') { dot = 'bad'; say = 'Your cube and the screen differ.'; more = 'Hold it with the same front and top as on screen. If a turn was missed, undo it on your cube, or scan again.'; actions = [btn('Scan again', startScan, 'sm')]; }
-      faces = [
-        el('figure', {}, mini(frontColours(main.P, main.f), N), el('figcaption', {}, 'Screen')),
-        el('figure', {}, mini(st.seen && st.seen.length === S ? st.seen : new Array(S).fill(null), N), el('figcaption', {}, 'Camera')),
-      ];
+        dot = 'warn'; const names = st.extra;
+        say = names && names.length === 1 ? `Make the same turn on your cube: <b>${names[0]}</b>.` : 'The screen is ahead of your cube.';
+        more = 'Or undo it on screen.';
+      } else if (tab === 'solve' && solveUI.status === 'working') { dot = 'good'; say = 'Finding the route\u2026'; }
+      else if (next) {
+        dot = k === 'look' ? 'warn' : 'good'; say = word;
+        if (k === 'hidden') { more = 'The camera can\u2019t see this layer from here. Make the turn, then tip another side towards it.'; actions.unshift(['I made it', madeIt, 'sm primary']); }
+        else more = k === 'look' ? 'Hold the cube so the camera can see a whole side.' : 'Hold it like the cube on screen, front towards you. The screen follows.';
+      } else if (p && p.half) { const hi = p.halfInfo; dot = 'good'; say = hi ? `Half way. Turn <b>${hi.move.name}</b> once more.` : 'Half way. Finish the turn.'; }
+      else if (p && p.offPath) { dot = 'warn'; say = 'That turn wasn\u2019t on the route.'; more = 'Turn it back, or press Solve again for a new route from here.'; }
+      else if (p && p.index >= p.length) { dot = 'good'; say = 'Solved. Nice work.'; }
+      else { dot = k === 'look' ? 'warn' : 'good'; say = k === 'look' ? 'Show the camera any side of your cube.' : 'In step with your cube. Turn it and the screen turns too.'; }
     }
-    const key = [st.mode, title, say, more, dot, scanning ? sc.step + ':' + (sc.live || []).map((c) => (c.sure >= 0.3 ? c.c : -1)).join('') : '', st.seen ? st.seen.join('') : '', main.f.join('')].join('|');
+    const show = st.mode !== 'off';
+    const key = [st.mode, title, say, more, dot, facesKey, actions.map((a) => a[0]).join()].join('|');
     if (!force && key === sig) return;
     sig = key;
     box.hidden = !show;
@@ -1989,35 +2000,37 @@ const cam = (() => {
     $('camTitle').textContent = title;
     $('camSay').innerHTML = say; $('camMore').textContent = more;
     $('camDot').dataset.state = dot;
-    put(Object.assign($('camFaces'), { innerHTML: '' }), faces);
-    put(Object.assign($('camActions'), { innerHTML: '' }), actions);
+    put(Object.assign($('camFaces'), { innerHTML: '' }), faces());
+    put(Object.assign($('camActions'), { innerHTML: '' }), actions.map(([label, fn, cls]) => el('button', { class: 'btn ' + (cls || 'sm'), type: 'button', onclick: fn }, label)));
   }
+  /** The little maps match the mirrored picture beside them. */
+  const mirrorShown = (rgbs, N) => rgbs.map((_, k) => rgbs[k - k % N + N - 1 - k % N]);
 
   return {
     state: st,
     get on() { return !!(camera && camera.on); },
     init() {
-      $('camSwitch').addEventListener('change', (e) => { if (e.target.checked) turnOn(); else turnOff(); });
+      const l = store.get('camColours2', null); st.learned = l && l.means && l.means.length === 6 ? l : null;
+      $('camSwitch').addEventListener('change', (e) => { if (!e.target.checked) turnOff(); else if (tab === 'learn' || tab === 'guide') turnOn(); else startScan(); });
       $('edScan').innerHTML = icon('camera') + 'Scan your cube with the camera';
       $('edScan').onclick = startScan;
       render(true);
     },
-    startScan, capture, back, cancelScan, turnOn, turnOff, tick,
+    startScan, capture, back, cancelScan, turnOn, turnOff, tick, savePictures,
     beforeChange(prev, names) {
       if (st.applying || !camera || !camera.on) return;
       st.trail.unshift({ f: prev, names: names && names.length === 1 ? names : null });
       st.trail.length = Math.min(st.trail.length, 4);
-      st.actedKey = '';
     },
-    onSet() { st.trail = []; st.synced = false; st.actedKey = ''; },
+    onSet() { st.trail = []; st.synced = false; st.good = st.missed = 0; if (st.follower) st.follower.reset(); },
     onTab() {
       if (st.mode === 'off' || st.mode === 'error' || st.mode === 'starting') return;
       if (st.mode === 'scan' && st.scan) { render(true); return; }
-      st.mode = modeForTab(); st.actedKey = '';
+      st.mode = modeForTab();
       if (st.mode !== 'setup') st.note = '';
       render(true);
     },
-    onSize() { if (st.scan) cancelScan(); st.synced = false; st.trail = []; st.actedKey = ''; st.seen = null; render(true); },
+    onSize() { const was = !!st.scan; st.scan = null; st.follower = null; st.synced = false; st.trail = []; st.view = null; if (camera && camera.on) { if (was) startScan(); else st.mode = modeForTab(); } render(true); },
     onProgress() { render(); },
   };
 })();

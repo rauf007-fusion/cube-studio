@@ -2,10 +2,10 @@
 // detection. Pure functions, no DOM, so they run in tests as well as in the page.
 
 // ---------- colour ----------
-const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+export const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
 const fLab = (t) => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116);
 /** Linear RGB (0..1) to CIE Lab (D65). */
-function linToLab([R, G, B]) {
+export function linToLab([R, G, B]) {
   const x = (0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047;
   const y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
   const z = (0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883;
@@ -27,7 +27,7 @@ export function dist(p, q) {
   return Math.sqrt(dl * dl + da * da + db * db);
 }
 /** Chroma-led distance for naming a group: which of the six it is depends on hue far more than on brightness. */
-function nameDist(p, q) {
+export function nameDist(p, q) {
   const cp = Math.hypot(p[1], p[2]), cq = Math.hypot(q[1], q[2]);
   if (cp < 14 || cq < 14) return Math.abs(cp - cq) * 2 + Math.abs(p[0] - q[0]) * 0.3; // white against anything
   let dh = Math.abs(Math.atan2(p[2], p[1]) - Math.atan2(q[2], q[1]));
@@ -78,14 +78,14 @@ function balanced(labs, means, per, pinned) {
   const m = hungarian(cost);
   return Array.from(m, (col) => Math.floor(col / per));
 }
-const meanOf = (labs, groups, g) => {
+export const meanOf = (labs, groups, g) => {
   const s = [0, 0, 0]; let k = 0;
   groups.forEach((x, i) => { if (x === g) { s[0] += labs[i][0]; s[1] += labs[i][1]; s[2] += labs[i][2]; k++; } });
   return k ? s.map((v) => v / k) : null;
 };
 
 /** Group into six exact-size groups, moving the group means until nothing changes. */
-function settle(labs, means, S, pinned) {
+export function settle(labs, means, S, pinned) {
   let groups = balanced(labs, means, S, pinned);
   for (let it = 0; it < 8; it++) {
     const next = means.map((m, g) => meanOf(labs, groups, g) || m);

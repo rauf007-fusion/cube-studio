@@ -1,7 +1,7 @@
-// camera.js — the webcam: start and stop it, and read the colours inside the guide square.
-// Frames are read as the camera sends them (not mirrored), so the grid is the face as seen from the front.
+// camera.js — the webcam: start and stop it, and hand over frames small enough to read quickly.
+// Frames come as the camera sends them (not mirrored).
 
-const CELL = 24; // pixels per sticker when sampling
+const LONG = 560; // width of a frame when it is read
 
 export function createCamera(video) {
   let stream = null;
@@ -17,7 +17,7 @@ export function createCamera(video) {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         const e = new Error('no camera API'); e.name = window.isSecureContext === false ? 'InsecureContext' : 'NotSupported'; throw e;
       }
-      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
       stream = s;
       video.srcObject = s;
       video.muted = true; video.playsInline = true;
@@ -28,36 +28,16 @@ export function createCamera(video) {
       for (const t of stream.getTracks()) t.stop();
       stream = null; video.srcObject = null;
     },
-    /** The guide square, in video pixels. */
-    guide(scale = 0.62) {
-      const w = video.videoWidth, h = video.videoHeight, side = Math.round(Math.min(w, h) * scale);
-      return { x: Math.round((w - side) / 2), y: Math.round((h - side) / 2), side, w, h };
-    },
-    /**
-     * Colours of an N×N grid inside the guide square, row by row as the camera sees it.
-     * Each cell is the median of its middle, so edges, glare spots and the black gaps count for little.
-     * Returns { rgbs, rough } where rough is how uneven each cell is (high: not a flat sticker).
-     */
-    sample(N) {
+    /** The current picture: { data (RGBA), w, h, scale } with scale = video pixels per frame pixel. */
+    grab() {
       if (!api.ready) return null;
-      const gd = api.guide(), px = CELL * N;
-      if (canvas.width !== px) { canvas.width = canvas.height = px; }
-      g.drawImage(video, gd.x, gd.y, gd.side, gd.side, 0, 0, px, px);
-      const data = g.getImageData(0, 0, px, px).data;
-      const rgbs = [], rough = [], lo = Math.round(CELL * 0.27), hi = Math.round(CELL * 0.73);
-      const ch = [[], [], []];
-      for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
-        ch[0].length = ch[1].length = ch[2].length = 0;
-        for (let y = r * CELL + lo; y < r * CELL + hi; y++) for (let x = c * CELL + lo; x < c * CELL + hi; x++) {
-          const k = (y * px + x) * 4;
-          ch[0].push(data[k]); ch[1].push(data[k + 1]); ch[2].push(data[k + 2]);
-        }
-        const med = ch.map((a) => { a.sort((p, q) => p - q); return a[a.length >> 1]; });
-        const iq = ch.map((a) => a[Math.floor(a.length * 0.85)] - a[Math.floor(a.length * 0.15)]);
-        rgbs.push(med); rough.push(Math.max(...iq));
-      }
-      return { rgbs, rough };
+      const W = video.videoWidth, H = video.videoHeight, k = Math.min(1, LONG / Math.max(W, H)), w = Math.round(W * k), h = Math.round(H * k);
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      g.drawImage(video, 0, 0, w, h);
+      return { data: g.getImageData(0, 0, w, h).data, w, h, scale: W / w };
     },
+    /** The last grabbed picture as a small canvas copy, for saving. */
+    snapshot() { const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height; c.getContext('2d').drawImage(canvas, 0, 0); return c; },
   };
   return api;
 }
